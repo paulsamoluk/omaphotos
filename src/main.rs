@@ -1,6 +1,7 @@
 mod app;
 mod decoder;
 mod histogram;
+mod import;
 mod library;
 mod photo_shader;
 mod settings;

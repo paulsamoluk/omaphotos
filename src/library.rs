@@ -126,7 +126,7 @@ impl LibraryIndex {
                 let camera = if cols[5].is_empty() {
                     None
                 } else {
-                    Some(unescape_field(cols[5]))
+                    Some(normalize_camera_name(&unescape_field(cols[5])))
                 };
                 let date_taken = if cols[6].is_empty() {
                     None
@@ -495,6 +495,16 @@ fn unescape_field(s: &str) -> String {
         }
     }
     out
+}
+
+fn normalize_camera_name(s: &str) -> String {
+    let trimmed = s.trim();
+    if let Some(rest) = trimmed.strip_prefix("NIKON CORPORATION ") {
+        if rest.to_ascii_uppercase().starts_with("NIKON") {
+            return rest.to_string();
+        }
+    }
+    trimmed.to_string()
 }
 
 /// Lightweight singular/plural normalizer for tag deduplication
