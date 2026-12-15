@@ -88,32 +88,6 @@ pub struct ExifSummary {
     pub orientation: u32,
 }
 
-impl ExifSummary {
-    pub fn compact_line(&self) -> Option<String> {
-        let mut parts = Vec::new();
-        if let Some(cam) = &self.camera {
-            parts.push(cam.clone());
-        }
-        if let Some(fl) = &self.focal_length {
-            parts.push(fl.clone());
-        }
-        if let Some(ap) = &self.aperture {
-            parts.push(ap.clone());
-        }
-        if let Some(sh) = &self.shutter {
-            parts.push(sh.clone());
-        }
-        if let Some(iso) = &self.iso {
-            parts.push(iso.clone());
-        }
-        if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join("  ·  "))
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct DecodedPhoto {
     pub id: u64,
@@ -490,7 +464,7 @@ fn parse_exif(bytes: &[u8]) -> ExifSummary {
             if let Some(r) = v.first() {
                 if r.denom != 0 {
                     let f = r.num as f64 / r.denom as f64;
-                    summary.aperture = Some(format!("f/{:.1}", f));
+                    summary.aperture = Some(format!("ƒ/{:.1}", f));
                 }
             }
         }

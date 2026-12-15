@@ -8,6 +8,7 @@ pub struct AppSettings {
     pub xmp_sidecars: bool,
     pub favorites: Vec<PathBuf>,
     pub last_folder: Option<PathBuf>,
+    pub last_tree_root: Option<PathBuf>,
     pub show_sidebar: bool,
     pub default_filter: FilterMode,
     pub default_linear_light: bool,
@@ -27,6 +28,7 @@ impl Default for AppSettings {
             xmp_sidecars: false,
             favorites,
             last_folder: None,
+            last_tree_root: None,
             show_sidebar: true,
             default_filter: FilterMode::Lanczos3,
             default_linear_light: true,
@@ -78,6 +80,11 @@ impl AppSettings {
                 "last_folder" => {
                     if !val.is_empty() {
                         cfg.last_folder = Some(PathBuf::from(val));
+                    }
+                }
+                "last_tree_root" => {
+                    if !val.is_empty() {
+                        cfg.last_tree_root = Some(PathBuf::from(val));
                     }
                 }
                 "favorites_present" => {
@@ -132,6 +139,9 @@ impl AppSettings {
         out.push_str(&format!("default_sharpen\t{:.3}\n", self.default_sharpen));
         if let Some(last) = &self.last_folder {
             out.push_str(&format!("last_folder\t{}\n", last.to_string_lossy()));
+        }
+        if let Some(root) = &self.last_tree_root {
+            out.push_str(&format!("last_tree_root\t{}\n", root.to_string_lossy()));
         }
         out.push_str("favorites_present\t1\n");
         for fav in &self.favorites {
@@ -205,9 +215,16 @@ pub fn list_subfolders(dir: &Path) -> Vec<PathBuf> {
         .map(|e| e.path())
         .filter(|p| {
             p.is_dir()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| !n.starts_with('.'))
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    !n.starts_with('.')
+                        && !matches!(
+                            n,
+                            "$RECYCLE.BIN"
+                                | "System Volume Information"
+                                | "Recovery"
+                                | "lost+found"
+                        )
+                })
         })
         .collect();
 
