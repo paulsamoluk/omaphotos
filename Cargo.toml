@@ -1,0 +1,21 @@
+[package]
+name = "omaphotos"
+version = "0.1.0"
+edition = "2024"
+description = "A photo-centric, high-precision JPEG viewer and library app for Omarchy and beyond."
+
+[dependencies]
+iced = { version = "0.14", features = ["wgpu", "tokio", "image", "advanced", "canvas"] }
+bytemuck = { version = "1", features = ["derive"] }
+zune-jpeg = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "webp", "bmp", "tiff", "jpeg"] }
+qcms = "0.3"
+kamadak-exif = "0.5"
+rfd = "0.15"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

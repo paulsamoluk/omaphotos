@@ -1,0 +1,2515 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use iced::keyboard::{self, Key, Modifiers, key::Named};
+use iced::widget::{
+    button, canvas, column, container, image as iced_image, operation, responsive, row, scrollable,
+    shader, slider, space, text, text_input, toggler,
+};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Subscription, Task};
+
+use crate::decoder::{DecodedPhoto, ThumbnailData, decode_photo, generate_thumbnail, scan_folder};
+use crate::histogram::HistogramWidget;
+use crate::library::{CullFlag, GridFilter, LibraryIndex};
+use crate::photo_shader::{
+    CanvasEvent, FilterMode, PhotoCanvasProgram, RenderSettings, ViewTransform, detect_gpu_info,
+};
+use crate::settings::{
+    AppSettings, DriveEntry, list_external_drives, list_subfolders, settings_path,
+};
+use crate::theme::AppPalette;
+use crate::xmp;
+
+static NEXT_PHOTO_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_photo_id() -> u64 {
+    NEXT_PHOTO_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Grid,
+    Photo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorTab {
+    Info,
+    RenderLab,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    OpenFolderDialog,
+    FolderSelected(Option<PathBuf>),
+    NavigateFolder(PathBuf),
+    NavigateUp,
+    ToggleFavoriteCurrent,
+    RemoveFavorite(PathBuf),
+    RefreshDrives,
+    ToggleSidebar,
+    ToggleSettings,
+    SetXmpSidecars(bool),
+    SyncFolderXmpNow,
+    SaveRenderDefaults,
+    SetViewMode(ViewMode),
+    OpenPhotoAt(usize),
+    SelectIndex(usize),
+    NextPhoto,
+    PrevPhoto,
+    PhotoDecoded {
+        path: PathBuf,
+        icc_enabled: bool,
+        result: Result<Arc<DecodedPhoto>, String>,
+    },
+    ThumbnailDecoded(Result<ThumbnailData, String>),
+    Canvas(CanvasEvent),
+    SetFilter(FilterMode),
+    ToggleLinearLight(bool),
+    SetSharpen(f32),
+    ToggleIcc(bool),
+    ToggleCompare,
+    ToggleSplitWipe,
+    ToggleLoupe,
+    ToggleImmersion,
+    ToggleRenderLab,
+    SetInspectorTab(InspectorTab),
+    ToggleFilmstrip,
+    ZoomFit,
+    ZoomActual,
+    ZoomStep(f32),
+    SetCullFlag(CullFlag),
+    SetRating(u8),
+    StartTagEditing,
+    StopTagEditing,
+    TagInputChanged(String),
+    CommitTagInput,
+    ApplyTagSuggestion(String),
+    RemoveTag(String),
+    SetGridFilter(GridFilter),
+    SetCameraFilter(Option<String>),
+    SetGridThumbSize(f32),
+    KeyPressed(Key, Modifiers),
+}
+
+pub struct OmaphotosApp {
+    palette: AppPalette,
+    library: LibraryIndex,
+    app_settings: AppSettings,
+
+    view_mode: ViewMode,
+    folder: Option<PathBuf>,
+    browse_dir: PathBuf,
+    subfolders: Vec<PathBuf>,
+    external_drives: Vec<DriveEntry>,
+
+    files: Vec<PathBuf>,
+    current_index: usize,
+    active_photo: Option<Arc<DecodedPhoto>>,
+    loading_active: bool,
+    error_message: Option<String>,
+
+    /// Small cache of recently decoded full-res photos (keyed by (path, apply_icc))
+    photo_cache: HashMap<(PathBuf, bool), Arc<DecodedPhoto>>,
+    in_flight_decodes: HashSet<(PathBuf, bool)>,
+
+    /// Disk-backed thumbnails for Grid View & Filmstrip
+    thumbnails: HashMap<PathBuf, iced_image::Handle>,
+
+    settings: RenderSettings,
+    transform: ViewTransform,
+    viewport_logical: [f32; 2],
+
+    grid_filter: GridFilter,
+    camera_filter: Option<String>,
+    grid_thumb_size: f32,
+
+    immersion_mode: bool,
+    show_render_lab: bool,
+    inspector_tab: InspectorTab,
+    show_filmstrip: bool,
+    show_settings: bool,
+    settings_status: Option<String>,
+
+    editing_tags: bool,
+    tag_input: String,
+    tag_input_id: iced::widget::Id,
+    gpu_info: String,
+}
+
+impl OmaphotosApp {
+    pub fn boot(initial_path: Option<PathBuf>) -> (Self, Task<Message>) {
+        let app_settings = AppSettings::load();
+        let initial_render = RenderSettings {
+            filter_mode: app_settings.default_filter,
+            linear_light: app_settings.default_linear_light,
+            sharpen: app_settings.default_sharpen,
+            apply_icc: app_settings.default_icc,
+            ..RenderSettings::default()
+        };
+
+        let default_browse = app_settings
+            .last_folder
+            .clone()
+            .filter(|p| p.is_dir())
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/"));
+
+        let subfolders = list_subfolders(&default_browse);
+        let external_drives = list_external_drives();
+
+        let mut app = Self {
+            palette: AppPalette::load(),
+            library: LibraryIndex::load(),
+            app_settings,
+            view_mode: ViewMode::Photo,
+            folder: None,
+            browse_dir: default_browse,
+            subfolders,
+            external_drives,
+            files: Vec::new(),
+            current_index: 0,
+            active_photo: None,
+            loading_active: false,
+            error_message: None,
+            photo_cache: HashMap::new(),
+            in_flight_decodes: HashSet::new(),
+            thumbnails: HashMap::new(),
+            settings: initial_render,
+            transform: ViewTransform::default(),
+            viewport_logical: [1200.0, 800.0],
+            grid_filter: GridFilter::All,
+            camera_filter: None,
+            grid_thumb_size: 210.0,
+            immersion_mode: false,
+            show_render_lab: true,
+            inspector_tab: InspectorTab::Info,
+            show_filmstrip: true,
+            show_settings: false,
+            settings_status: None,
+            editing_tags: false,
+            tag_input: String::new(),
+            tag_input_id: iced::widget::Id::new("omaphotos_tag_input"),
+            gpu_info: detect_gpu_info(),
+        };
+
+        let task = if let Some(path) = initial_path {
+            app.load_initial_path(path)
+        } else {
+            Task::none()
+        };
+
+        (app, task)
+    }
+
+    pub fn title(&self) -> String {
+        if let Some(path) = self.files.get(self.current_index) {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                return format!("{} — Omaphotos", name);
+            }
+        }
+        "Omaphotos".to_string()
+    }
+
+    pub fn theme(&self) -> iced::Theme {
+        self.palette.iced_theme()
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        keyboard::listen().filter_map(|event| match event {
+            keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                Some(Message::KeyPressed(key, modifiers))
+            }
+            _ => None,
+        })
+    }
+
+    fn load_initial_path(&mut self, path: PathBuf) -> Task<Message> {
+        if path.is_file() {
+            let parent = path.parent().map(|p| p.to_path_buf());
+            if let Some(dir) = parent {
+                let files = scan_folder(&dir);
+                let idx = files.iter().position(|p| p == &path).unwrap_or(0);
+                self.view_mode = ViewMode::Photo;
+                return self.open_folder_with_index(dir, files, idx);
+            }
+            Task::none()
+        } else if path.is_dir() {
+            let files = scan_folder(&path);
+            self.view_mode = ViewMode::Photo;
+            self.open_folder_with_index(path, files, 0)
+        } else {
+            self.error_message = Some(format!("Path not found: {}", path.display()));
+            Task::none()
+        }
+    }
+
+    fn open_folder_with_index(
+        &mut self,
+        dir: PathBuf,
+        files: Vec<PathBuf>,
+        index: usize,
+    ) -> Task<Message> {
+        self.browse_dir = dir.clone();
+        self.subfolders = list_subfolders(&dir);
+        self.folder = Some(dir.clone());
+        self.app_settings.last_folder = Some(dir);
+        self.app_settings.save();
+
+        // If XMP sidecars are enabled, import any existing .xmp ratings/picks/tags for this folder
+        if self.app_settings.xmp_sidecars {
+            for p in &files {
+                if let Some(xm) = xmp::read_xmp_sidecar(p) {
+                    if let Some(flag) = xm.flag {
+                        self.library.set_flag(p, flag);
+                    }
+                    if let Some(rating) = xm.rating {
+                        self.library.set_rating(p, rating);
+                    }
+                    if !xm.tags.is_empty() {
+                        self.library.merge_xmp_tags(p, &xm.tags);
+                    }
+                }
+            }
+        }
+
+        self.files = files;
+        self.current_index = index.min(self.files.len().saturating_sub(1));
+        self.active_photo = None;
+        self.error_message = None;
+        self.photo_cache.clear();
+        self.in_flight_decodes.clear();
+        self.thumbnails.clear();
+        self.transform = ViewTransform::default();
+        self.grid_filter = GridFilter::All;
+        self.camera_filter = None;
+
+        if self.files.is_empty() {
+            self.loading_active = false;
+            return Task::none();
+        }
+
+        let mut tasks = Vec::new();
+        tasks.push(self.load_current_and_neighbors());
+
+        // Bounded concurrency (4 workers) so large folders of high-MP JPEGs stay lean on RAM
+        let thumb_sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let thumb_paths: Vec<PathBuf> = self.files.iter().take(160).cloned().collect();
+        for p in thumb_paths {
+            let sem = Arc::clone(&thumb_sem);
+            tasks.push(Task::perform(
+                async move {
+                    let _permit = sem.acquire_owned().await;
+                    tokio::task::spawn_blocking(move || generate_thumbnail(&p, 220))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                },
+                Message::ThumbnailDecoded,
+            ));
+        }
+
+        Task::batch(tasks)
+    }
+
+    fn filtered_indices(&self) -> Vec<usize> {
+        self.files
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                self.library
+                    .get(p)
+                    .matches_filter(self.grid_filter, self.camera_filter.as_deref())
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn available_cameras(&self) -> Vec<String> {
+        let mut cams = BTreeSet::new();
+        for p in &self.files {
+            if let Some(cam) = self.library.get(p).camera {
+                cams.insert(cam);
+            }
+        }
+        cams.into_iter().collect()
+    }
+
+    fn load_current_and_neighbors(&mut self) -> Task<Message> {
+        let Some(active_path) = self.files.get(self.current_index).cloned() else {
+            return Task::none();
+        };
+
+        let icc = self.settings.apply_icc;
+        let mut tasks = Vec::new();
+
+        if let Some(cached) = self.photo_cache.get(&(active_path.clone(), icc)).cloned() {
+            self.active_photo = Some(cached);
+            self.loading_active = false;
+            self.error_message = None;
+        } else {
+            self.loading_active = true;
+            tasks.push(self.spawn_decode(active_path, icc));
+        }
+
+        let len = self.files.len();
+        if len > 1 {
+            let next_idx = (self.current_index + 1) % len;
+            let prev_idx = (self.current_index + len - 1) % len;
+            for idx in [next_idx, prev_idx] {
+                if let Some(p) = self.files.get(idx).cloned() {
+                    if !self.photo_cache.contains_key(&(p.clone(), icc))
+                        && !self.in_flight_decodes.contains(&(p.clone(), icc))
+                    {
+                        tasks.push(self.spawn_decode(p, icc));
+                    }
+                }
+            }
+        }
+
+        Task::batch(tasks)
+    }
+
+    fn spawn_decode(&mut self, path: PathBuf, icc_enabled: bool) -> Task<Message> {
+        self.in_flight_decodes.insert((path.clone(), icc_enabled));
+        let path_for_msg = path.clone();
+        Task::perform(
+            async move {
+                let id = next_photo_id();
+                tokio::task::spawn_blocking(move || {
+                    decode_photo(&path, id, icc_enabled).map(Arc::new)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+            },
+            move |result| Message::PhotoDecoded {
+                path: path_for_msg,
+                icc_enabled,
+                result,
+            },
+        )
+    }
+
+    fn current_fit_zoom(&self) -> f32 {
+        let Some(photo) = &self.active_photo else {
+            return 1.0;
+        };
+        let avail_w = (self.viewport_logical[0] - 40.0).max(1.0);
+        let avail_h = (self.viewport_logical[1] - 40.0).max(1.0);
+        (avail_w / photo.width as f32)
+            .min(avail_h / photo.height as f32)
+            .min(1.0)
+    }
+
+    fn step_filtered(&mut self, delta: isize) -> Task<Message> {
+        let visible = self.filtered_indices();
+        if visible.is_empty() {
+            return Task::none();
+        }
+        let pos = visible
+            .iter()
+            .position(|&i| i == self.current_index)
+            .unwrap_or(0);
+        let next_pos = (pos as isize + delta).rem_euclid(visible.len() as isize) as usize;
+        self.current_index = visible[next_pos];
+        self.transform = ViewTransform::default();
+        self.load_current_and_neighbors()
+    }
+
+    fn maybe_write_xmp(&mut self, path: &PathBuf) {
+        if !self.app_settings.xmp_sidecars {
+            return;
+        }
+        let meta = self.library.get(path);
+        if let Err(e) = xmp::write_xmp_sidecar(path, meta.flag, meta.rating, &meta.tags) {
+            self.error_message = Some(e);
+        }
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::OpenFolderDialog => {
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Open Photo Folder")
+                            .pick_folder()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    Message::FolderSelected,
+                );
+            }
+            Message::FolderSelected(Some(dir)) | Message::NavigateFolder(dir) => {
+                if dir.is_dir() {
+                    let files = scan_folder(&dir);
+                    return self.open_folder_with_index(dir, files, 0);
+                }
+            }
+            Message::FolderSelected(None) => {}
+            Message::NavigateUp => {
+                if let Some(parent) = self.browse_dir.parent().map(|p| p.to_path_buf()) {
+                    let files = scan_folder(&parent);
+                    return self.open_folder_with_index(parent, files, 0);
+                }
+            }
+            Message::ToggleFavoriteCurrent => {
+                let target = self
+                    .folder
+                    .clone()
+                    .unwrap_or_else(|| self.browse_dir.clone());
+                self.app_settings.toggle_favorite(target);
+            }
+            Message::RemoveFavorite(dir) => {
+                self.app_settings.remove_favorite(&dir);
+            }
+            Message::RefreshDrives => {
+                self.external_drives = list_external_drives();
+                self.subfolders = list_subfolders(&self.browse_dir);
+            }
+            Message::ToggleSidebar => {
+                self.app_settings.show_sidebar = !self.app_settings.show_sidebar;
+                self.app_settings.save();
+                self.immersion_mode = false;
+            }
+            Message::ToggleSettings => {
+                self.show_settings = !self.show_settings;
+                self.settings_status = None;
+                if self.show_settings {
+                    self.immersion_mode = false;
+                }
+            }
+            Message::SetXmpSidecars(enabled) => {
+                self.app_settings.xmp_sidecars = enabled;
+                self.app_settings.save();
+                if enabled {
+                    // Immediately read any existing XMP sidecars in the open folder
+                    let mut imported = 0usize;
+                    for p in &self.files {
+                        if let Some(xm) = xmp::read_xmp_sidecar(p) {
+                            if let Some(flag) = xm.flag {
+                                self.library.set_flag(p, flag);
+                            }
+                            if let Some(rating) = xm.rating {
+                                self.library.set_rating(p, rating);
+                            }
+                            if !xm.tags.is_empty() {
+                                self.library.merge_xmp_tags(p, &xm.tags);
+                            }
+                            imported += 1;
+                        }
+                    }
+                    self.settings_status = Some(if imported > 0 {
+                        format!(
+                            "XMP sidecars enabled · imported metadata from {} sidecar(s).",
+                            imported
+                        )
+                    } else {
+                        "XMP sidecars enabled · Picks & ratings will write standard .xmp files."
+                            .to_string()
+                    });
+                } else {
+                    self.settings_status = Some(
+                        "XMP sidecars disabled · Picks & ratings stay in Omaphotos index only."
+                            .to_string(),
+                    );
+                }
+            }
+            Message::SyncFolderXmpNow => {
+                let mut written = 0usize;
+                let mut failed = 0usize;
+                for p in &self.files {
+                    let meta = self.library.get(p);
+                    if meta.flag != CullFlag::Unflagged || meta.rating > 0 || !meta.tags.is_empty() {
+                        match xmp::write_xmp_sidecar(p, meta.flag, meta.rating, &meta.tags) {
+                            Ok(()) => written += 1,
+                            Err(_) => failed += 1,
+                        }
+                    }
+                }
+                self.settings_status = Some(if failed == 0 {
+                    format!("Synced {} rated/flagged photo(s) to .xmp sidecars.", written)
+                } else {
+                    format!(
+                        "Synced {} sidecar(s), {} failed (check folder permissions).",
+                        written, failed
+                    )
+                });
+            }
+            Message::SaveRenderDefaults => {
+                self.app_settings.default_filter = self.settings.filter_mode;
+                self.app_settings.default_linear_light = self.settings.linear_light;
+                self.app_settings.default_icc = self.settings.apply_icc;
+                self.app_settings.default_sharpen = self.settings.sharpen;
+                self.app_settings.save();
+                self.settings_status = Some(format!(
+                    "Saved defaults: {} · Linear {} · ICC {} · CAS {}%",
+                    self.settings.filter_mode.label(),
+                    if self.settings.linear_light { "ON" } else { "OFF" },
+                    if self.settings.apply_icc { "ON" } else { "OFF" },
+                    (self.settings.sharpen * 100.0).round() as i32
+                ));
+            }
+            Message::SetViewMode(mode) => {
+                self.view_mode = mode;
+                self.show_settings = false;
+                if mode == ViewMode::Grid {
+                    self.immersion_mode = false;
+                } else {
+                    return self.load_current_and_neighbors();
+                }
+            }
+            Message::OpenPhotoAt(idx) => {
+                if idx < self.files.len() {
+                    self.current_index = idx;
+                    self.view_mode = ViewMode::Photo;
+                    self.show_settings = false;
+                    self.transform = ViewTransform::default();
+                    return self.load_current_and_neighbors();
+                }
+            }
+            Message::SelectIndex(idx) => {
+                if idx < self.files.len() && idx != self.current_index {
+                    self.current_index = idx;
+                    self.transform = ViewTransform::default();
+                    return self.load_current_and_neighbors();
+                }
+            }
+            Message::NextPhoto => return self.step_filtered(1),
+            Message::PrevPhoto => return self.step_filtered(-1),
+            Message::PhotoDecoded {
+                path,
+                icc_enabled,
+                result,
+            } => {
+                self.in_flight_decodes.remove(&(path.clone(), icc_enabled));
+                let is_still_current = self
+                    .files
+                    .get(self.current_index)
+                    .is_some_and(|p| p == &path)
+                    && self.settings.apply_icc == icc_enabled;
+
+                match result {
+                    Ok(photo) => {
+                        self.library.update_photo_info(
+                            &path,
+                            photo.width,
+                            photo.height,
+                            photo.exif.camera.clone(),
+                            photo.exif.date_taken.clone(),
+                        );
+
+                        if self.photo_cache.len() >= 6 {
+                            let active_key = self
+                                .files
+                                .get(self.current_index)
+                                .map(|p| (p.clone(), self.settings.apply_icc));
+                            if let Some(evict) = self
+                                .photo_cache
+                                .keys()
+                                .find(|k| Some(*k) != active_key.as_ref())
+                                .cloned()
+                            {
+                                self.photo_cache.remove(&evict);
+                            }
+                        }
+                        self.photo_cache
+                            .insert((path, icc_enabled), Arc::clone(&photo));
+
+                        if is_still_current {
+                            self.active_photo = Some(photo);
+                            self.loading_active = false;
+                            self.error_message = None;
+                        }
+                    }
+                    Err(err) => {
+                        if is_still_current {
+                            self.loading_active = false;
+                            self.error_message = Some(err);
+                        }
+                    }
+                }
+            }
+            Message::ThumbnailDecoded(Ok(thumb)) => {
+                if thumb.orig_width > 0 && thumb.orig_height > 0 {
+                    self.library.update_photo_info(
+                        &thumb.path,
+                        thumb.orig_width,
+                        thumb.orig_height,
+                        thumb.camera,
+                        thumb.date_taken,
+                    );
+                } else {
+                    let existing = self.library.get(&thumb.path);
+                    if existing.width == 0 || existing.height == 0 {
+                        self.library.update_photo_info(
+                            &thumb.path,
+                            thumb.width,
+                            thumb.height,
+                            None,
+                            None,
+                        );
+                    }
+                }
+                let handle = iced_image::Handle::from_rgba(thumb.width, thumb.height, thumb.rgba);
+                self.thumbnails.insert(thumb.path, handle);
+            }
+            Message::ThumbnailDecoded(Err(_)) => {}
+            Message::Canvas(ev) => match ev {
+                CanvasEvent::ViewportMeasured { logical_size } => {
+                    self.viewport_logical = logical_size;
+                }
+                CanvasEvent::SetSplitX(x) => {
+                    self.settings.split_x = x.clamp(0.02, 0.98);
+                }
+                CanvasEvent::ZoomAt {
+                    factor,
+                    cursor_from_center,
+                    bounds_size,
+                } => {
+                    self.viewport_logical = bounds_size;
+                    let old_zoom = if self.transform.fit_mode {
+                        self.current_fit_zoom()
+                    } else {
+                        self.transform.zoom
+                    };
+                    let new_zoom = (old_zoom * factor).clamp(0.05, 16.0);
+                    let ratio = new_zoom / old_zoom;
+
+                    let old_pan = if self.transform.fit_mode {
+                        [0.0, 0.0]
+                    } else {
+                        self.transform.pan
+                    };
+
+                    let new_pan_x =
+                        cursor_from_center[0] - (cursor_from_center[0] - old_pan[0]) * ratio;
+                    let new_pan_y =
+                        cursor_from_center[1] - (cursor_from_center[1] - old_pan[1]) * ratio;
+
+                    self.transform.fit_mode = false;
+                    self.transform.zoom = new_zoom;
+                    self.transform.pan = [new_pan_x, new_pan_y];
+                }
+                CanvasEvent::PanBy { delta_logical } => {
+                    if self.transform.fit_mode {
+                        self.transform.zoom = self.current_fit_zoom();
+                        self.transform.fit_mode = false;
+                    }
+                    self.transform.pan[0] += delta_logical[0];
+                    self.transform.pan[1] += delta_logical[1];
+                }
+                CanvasEvent::ToggleFitOrActual => {
+                    if self.transform.fit_mode {
+                        self.transform.fit_mode = false;
+                        self.transform.zoom = 1.0;
+                        self.transform.pan = [0.0, 0.0];
+                    } else {
+                        self.transform = ViewTransform::default();
+                    }
+                }
+            },
+            Message::SetFilter(mode) => {
+                self.settings.filter_mode = mode;
+                self.settings.compare_baseline = false;
+            }
+            Message::ToggleLinearLight(v) => {
+                self.settings.linear_light = v;
+                self.settings.compare_baseline = false;
+            }
+            Message::SetSharpen(v) => {
+                self.settings.sharpen = v.clamp(0.0, 1.0);
+                self.settings.compare_baseline = false;
+            }
+            Message::ToggleIcc(v) => {
+                self.settings.apply_icc = v;
+                return self.load_current_and_neighbors();
+            }
+            Message::ToggleCompare => {
+                self.settings.compare_baseline = !self.settings.compare_baseline;
+                if self.settings.compare_baseline {
+                    self.settings.split_wipe = false;
+                }
+            }
+            Message::ToggleSplitWipe => {
+                self.settings.split_wipe = !self.settings.split_wipe;
+                if self.settings.split_wipe {
+                    self.settings.compare_baseline = false;
+                }
+            }
+            Message::ToggleLoupe => {
+                self.settings.loupe_enabled = !self.settings.loupe_enabled;
+            }
+            Message::ToggleImmersion => {
+                if self.view_mode == ViewMode::Photo {
+                    self.immersion_mode = !self.immersion_mode;
+                }
+            }
+            Message::ToggleRenderLab => {
+                self.show_render_lab = !self.show_render_lab;
+                self.immersion_mode = false;
+            }
+            Message::SetInspectorTab(tab) => {
+                self.inspector_tab = tab;
+            }
+            Message::ToggleFilmstrip => {
+                self.show_filmstrip = !self.show_filmstrip;
+                self.immersion_mode = false;
+            }
+            Message::ZoomFit => {
+                self.transform = ViewTransform::default();
+            }
+            Message::ZoomActual => {
+                self.transform.fit_mode = false;
+                self.transform.zoom = 1.0;
+                self.transform.pan = [0.0, 0.0];
+            }
+            Message::ZoomStep(factor) => {
+                let base = if self.transform.fit_mode {
+                    self.current_fit_zoom()
+                } else {
+                    self.transform.zoom
+                };
+                self.transform.fit_mode = false;
+                self.transform.zoom = (base * factor).clamp(0.05, 16.0);
+            }
+            Message::SetCullFlag(flag) => {
+                if let Some(path) = self.files.get(self.current_index).cloned() {
+                    self.library.set_flag(&path, flag);
+                    self.maybe_write_xmp(&path);
+                }
+            }
+            Message::SetRating(stars) => {
+                if let Some(path) = self.files.get(self.current_index).cloned() {
+                    let cur = self.library.get(&path).rating;
+                    let next = if cur == stars { 0 } else { stars };
+                    self.library.set_rating(&path, next);
+                    self.maybe_write_xmp(&path);
+                }
+            }
+            Message::StartTagEditing => {
+                self.editing_tags = true;
+                self.show_render_lab = true;
+                self.inspector_tab = InspectorTab::Info;
+                self.immersion_mode = false;
+                return operation::focus(self.tag_input_id.clone());
+            }
+            Message::StopTagEditing => {
+                self.editing_tags = false;
+                self.tag_input.clear();
+            }
+            Message::TagInputChanged(val) => {
+                self.tag_input = val;
+            }
+            Message::CommitTagInput => {
+                if let Some(path) = self.files.get(self.current_index).cloned() {
+                    let parts: Vec<String> = self
+                        .tag_input
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if self.library.add_tags(&path, &parts) {
+                        self.maybe_write_xmp(&path);
+                    }
+                }
+                self.tag_input.clear();
+            }
+            Message::ApplyTagSuggestion(suggested) => {
+                if let Some(path) = self.files.get(self.current_index).cloned() {
+                    // Commit any earlier comma-separated tokens + the clicked suggestion
+                    let mut parts: Vec<String> = self
+                        .tag_input
+                        .rsplit_once(',')
+                        .map(|(prefix, _)| {
+                            prefix
+                                .split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    parts.push(suggested);
+                    if self.library.add_tags(&path, &parts) {
+                        self.maybe_write_xmp(&path);
+                    }
+                }
+                self.tag_input.clear();
+                return operation::focus(self.tag_input_id.clone());
+            }
+            Message::RemoveTag(tag) => {
+                if let Some(path) = self.files.get(self.current_index).cloned() {
+                    if self.library.remove_tag(&path, &tag) {
+                        self.maybe_write_xmp(&path);
+                    }
+                }
+            }
+            Message::SetGridFilter(f) => {
+                self.grid_filter = f;
+            }
+            Message::SetCameraFilter(cam) => {
+                self.camera_filter = cam;
+            }
+            Message::SetGridThumbSize(size) => {
+                self.grid_thumb_size = size.clamp(110.0, 360.0);
+            }
+            Message::KeyPressed(key, modifiers) => {
+                // While typing in the tag input, never hijack letter/number shortcuts!
+                if self.editing_tags {
+                    if matches!(key.as_ref(), Key::Named(Named::Escape)) {
+                        self.editing_tags = false;
+                        self.tag_input.clear();
+                    }
+                    return Task::none();
+                }
+
+                match key.as_ref() {
+                Key::Named(Named::Tab) | Key::Character("h") => {
+                    return self.update(Message::ToggleImmersion);
+                }
+                Key::Character("a") => {
+                    if self.view_mode == ViewMode::Photo && !self.files.is_empty() {
+                        return self.update(Message::StartTagEditing);
+                    }
+                }
+                Key::Named(Named::Escape) => {
+                    if self.show_settings {
+                        self.show_settings = false;
+                    } else if self.immersion_mode {
+                        self.immersion_mode = false;
+                    } else if self.settings.loupe_enabled {
+                        self.settings.loupe_enabled = false;
+                    } else if self.settings.split_wipe {
+                        self.settings.split_wipe = false;
+                    } else if self.view_mode == ViewMode::Photo && !self.files.is_empty() {
+                        self.view_mode = ViewMode::Grid;
+                    }
+                }
+                Key::Character(",") => return self.update(Message::ToggleSettings),
+                Key::Character("b") => return self.update(Message::ToggleSidebar),
+                Key::Named(Named::Enter) | Key::Named(Named::Space) => {
+                    if !self.show_settings && self.view_mode == ViewMode::Grid && !self.files.is_empty() {
+                        return self.update(Message::OpenPhotoAt(self.current_index));
+                    }
+                }
+                Key::Named(Named::ArrowRight) | Key::Character("j") => {
+                    if !self.show_settings {
+                        return self.update(Message::NextPhoto);
+                    }
+                }
+                Key::Named(Named::ArrowLeft) | Key::Character("k") => {
+                    if !self.show_settings {
+                        return self.update(Message::PrevPhoto);
+                    }
+                }
+                Key::Character("g") => {
+                    let next = if self.view_mode == ViewMode::Grid {
+                        ViewMode::Photo
+                    } else {
+                        ViewMode::Grid
+                    };
+                    return self.update(Message::SetViewMode(next));
+                }
+                Key::Character("o") => return self.update(Message::OpenFolderDialog),
+                Key::Character("r") => return self.update(Message::ToggleRenderLab),
+                Key::Character("t") => return self.update(Message::ToggleFilmstrip),
+                Key::Character("c") => return self.update(Message::ToggleCompare),
+                Key::Character("w") => return self.update(Message::ToggleSplitWipe),
+                Key::Character("z") => return self.update(Message::ToggleLoupe),
+                Key::Character("p") => return self.update(Message::SetCullFlag(CullFlag::Pick)),
+                Key::Character("x") => return self.update(Message::SetCullFlag(CullFlag::Reject)),
+                Key::Character("u") => {
+                    return self.update(Message::SetCullFlag(CullFlag::Unflagged));
+                }
+                Key::Character("f") => {
+                    self.transform = ViewTransform::default();
+                }
+                Key::Character("0") | Key::Character(")") => {
+                    if self.view_mode == ViewMode::Grid || modifiers.shift() {
+                        return self.update(Message::SetRating(0));
+                    } else {
+                        self.transform = ViewTransform::default();
+                    }
+                }
+                Key::Character("1") | Key::Character("!") => {
+                    if self.view_mode == ViewMode::Grid || modifiers.shift() {
+                        return self.update(Message::SetRating(1));
+                    } else {
+                        self.transform.fit_mode = false;
+                        self.transform.zoom = 1.0;
+                        self.transform.pan = [0.0, 0.0];
+                    }
+                }
+                Key::Character("2") | Key::Character("@") => {
+                    if self.view_mode == ViewMode::Grid || modifiers.shift() {
+                        return self.update(Message::SetRating(2));
+                    } else {
+                        self.transform.fit_mode = false;
+                        self.transform.zoom = 2.0;
+                        self.transform.pan = [0.0, 0.0];
+                    }
+                }
+                Key::Character("3") | Key::Character("#") => {
+                    if self.view_mode == ViewMode::Grid || modifiers.shift() {
+                        return self.update(Message::SetRating(3));
+                    }
+                }
+                Key::Character("4") | Key::Character("$") => {
+                    if self.view_mode == ViewMode::Grid || modifiers.shift() {
+                        return self.update(Message::SetRating(4));
+                    }
+                }
+                Key::Character("5") | Key::Character("%") => {
+                    if self.view_mode == ViewMode::Grid || modifiers.shift() {
+                        return self.update(Message::SetRating(5));
+                    }
+                }
+                Key::Character("=") | Key::Character("+") => {
+                    return self.update(Message::ZoomStep(1.25));
+                }
+                Key::Character("-") => {
+                    return self.update(Message::ZoomStep(0.8));
+                }
+                _ => {}
+                }
+            }
+        }
+
+        Task::none()
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let content: Element<'_, Message> =
+            if self.immersion_mode && self.view_mode == ViewMode::Photo && !self.show_settings {
+                self.view_photo_stage()
+            } else {
+                let top_bar = self.view_top_bar();
+                let center_area: Element<'_, Message> = if self.show_settings {
+                    self.view_settings_panel()
+                } else {
+                    match self.view_mode {
+                        ViewMode::Grid => self.view_grid(),
+                        ViewMode::Photo => {
+                            let stage = self.view_photo_stage();
+                            if self.show_render_lab {
+                                row![stage, self.view_render_lab()]
+                                    .width(Length::Fill)
+                                    .height(Length::Fill)
+                                    .into()
+                            } else {
+                                stage
+                            }
+                        }
+                    }
+                };
+
+                let body: Element<'_, Message> = if self.app_settings.show_sidebar {
+                    row![self.view_sidebar(), center_area]
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into()
+                } else {
+                    center_area
+                };
+
+                let mut root = column![top_bar, body]
+                    .width(Length::Fill)
+                    .height(Length::Fill);
+
+                if !self.show_settings
+                    && self.view_mode == ViewMode::Photo
+                    && self.show_filmstrip
+                    && !self.files.is_empty()
+                {
+                    root = root.push(self.view_filmstrip());
+                }
+
+                root.into()
+            };
+
+        let bg = self.palette.canvas_bg;
+        container(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(bg)),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn view_sidebar(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+        let current_target = self
+            .folder
+            .clone()
+            .unwrap_or_else(|| self.browse_dir.clone());
+        let is_fav = self.app_settings.is_favorite(&current_target);
+
+        let pin_btn = self.chrome_button(
+            if is_fav { "★ Favorited" } else { "☆ Favorite" },
+            is_fav,
+            Message::ToggleFavoriteCurrent,
+        );
+
+        let mut fav_list = column![].spacing(4);
+        if self.app_settings.favorites.is_empty() {
+            fav_list = fav_list.push(
+                text("No favorites yet — click ☆ Favorite on any folder.")
+                    .size(11)
+                    .color(p.text_muted),
+            );
+        } else {
+            for fav in &self.app_settings.favorites {
+                let name = fav
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| fav.to_string_lossy().to_string());
+                let active = self.folder.as_ref() == Some(fav);
+
+                let fav_btn = self.sidebar_row_button(
+                    &format!("★  {}", name),
+                    active,
+                    Message::NavigateFolder(fav.clone()),
+                );
+
+                let muted = p.text_muted;
+                let remove_btn = button(text("×").size(13).color(muted))
+                    .padding(Padding::from([4, 7]))
+                    .style(|_, status| {
+                        let bg = match status {
+                            button::Status::Hovered => {
+                                Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.08)))
+                            }
+                            _ => None,
+                        };
+                        button::Style {
+                            background: bg,
+                            border: Border {
+                                radius: 4.0.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }
+                    })
+                    .on_press(Message::RemoveFavorite(fav.clone()));
+
+                fav_list = fav_list.push(
+                    row![fav_btn, remove_btn]
+                        .spacing(2)
+                        .align_y(Alignment::Center),
+                );
+            }
+        }
+
+        // Current directory browser header + Up button
+        let browse_name = self
+            .browse_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| self.browse_dir.to_string_lossy().to_string());
+
+        let can_go_up = self.browse_dir.parent().is_some();
+        let up_row = row![
+            text(browse_name).size(12).color(p.text_primary),
+            space::horizontal(),
+            if can_go_up {
+                self.chrome_button("↑ Up", false, Message::NavigateUp)
+            } else {
+                text("").into()
+            },
+        ]
+        .align_y(Alignment::Center);
+
+        let mut folder_list = column![].spacing(3);
+        if self.subfolders.is_empty() {
+            folder_list = folder_list.push(
+                text("No subfolders")
+                    .size(11)
+                    .color(p.text_muted),
+            );
+        } else {
+            for sub in &self.subfolders {
+                let name = sub
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Folder");
+                let active = self.folder.as_ref() == Some(sub);
+                folder_list = folder_list.push(self.sidebar_row_button(
+                    &format!("▸  {}", name),
+                    active,
+                    Message::NavigateFolder(sub.clone()),
+                ));
+            }
+        }
+
+        let mut drives_list = column![].spacing(3);
+        if self.external_drives.is_empty() {
+            drives_list = drives_list.push(
+                text("No external drives mounted")
+                    .size(11)
+                    .color(p.text_muted),
+            );
+        } else {
+            for drive in &self.external_drives {
+                let active = self.folder.as_ref() == Some(&drive.path)
+                    || self.browse_dir.starts_with(&drive.path);
+                drives_list = drives_list.push(self.sidebar_row_button(
+                    &format!("◉  {}", drive.label),
+                    active,
+                    Message::NavigateFolder(drive.path.clone()),
+                ));
+            }
+        }
+
+        let sidebar_content = column![
+            row![
+                text("FAVORITES").size(11).color(p.text_muted),
+                space::horizontal(),
+                pin_btn,
+            ]
+            .align_y(Alignment::Center),
+            fav_list,
+            self.divider(),
+            row![
+                text("DRIVES").size(11).color(p.text_muted),
+                space::horizontal(),
+                self.chrome_button("↻", false, Message::RefreshDrives),
+            ]
+            .align_y(Alignment::Center),
+            drives_list,
+            self.divider(),
+            text("FOLDERS").size(11).color(p.text_muted),
+            up_row,
+            folder_list,
+            self.divider(),
+            self.inspector_choice_button("+ Open Folder…", false, Message::OpenFolderDialog),
+        ]
+        .spacing(10)
+        .padding(Padding::from([14, 12]));
+
+        let surface = p.surface;
+        let border = p.border;
+        container(scrollable(sidebar_content))
+            .width(Length::Fixed(242.0))
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(surface)),
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn view_settings_panel(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+        let xmp_enabled = self.app_settings.xmp_sidecars;
+
+        let xmp_toggle = row![
+            column![
+                text("Standard .xmp Sidecar Files")
+                    .size(14)
+                    .color(p.text_primary),
+                text("Write and read xmp:Rating and digiKam:PickLabel next to each JPEG (compatible with Lightroom, Darktable, and DigiKam). Original JPEGs are never modified.")
+                    .size(12)
+                    .color(p.text_secondary),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+            toggler(xmp_enabled).on_toggle(Message::SetXmpSidecars),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center);
+
+        let sync_row: Element<'_, Message> = if xmp_enabled && !self.files.is_empty() {
+            row![
+                text("Export existing picks & star ratings in the current folder to .xmp sidecars:")
+                    .size(12)
+                    .color(p.text_muted),
+                space::horizontal(),
+                self.chrome_button("Sync Current Folder to .xmp", true, Message::SyncFolderXmpNow),
+            ]
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            text("").into()
+        };
+
+        let render_defaults_row = row![
+            column![
+                text("Default Rendering Pipeline")
+                    .size(14)
+                    .color(p.text_primary),
+                text(format!(
+                    "Current saved defaults: {}  ·  Linear-Light: {}  ·  ICC: {}  ·  CAS: {}%",
+                    self.app_settings.default_filter.label(),
+                    if self.app_settings.default_linear_light { "ON" } else { "OFF" },
+                    if self.app_settings.default_icc { "ON" } else { "OFF" },
+                    (self.app_settings.default_sharpen * 100.0).round() as i32
+                ))
+                .size(12)
+                .color(p.text_secondary),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+            self.chrome_button(
+                "Save Current Render Lab as Default",
+                false,
+                Message::SaveRenderDefaults
+            ),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center);
+
+        let status_el: Element<'_, Message> = if let Some(msg) = &self.settings_status {
+            text(msg).size(12).color(p.accent).into()
+        } else {
+            text("").into()
+        };
+
+        let cfg_path = settings_path().to_string_lossy().to_string();
+
+        let card = column![
+            row![
+                text("Settings").size(20).color(p.text_primary),
+                space::horizontal(),
+                self.chrome_button("Done (Esc)", true, Message::ToggleSettings),
+            ]
+            .align_y(Alignment::Center),
+            self.divider(),
+            text("METADATA & SIDECARS").size(11).color(p.text_muted),
+            xmp_toggle,
+            sync_row,
+            self.divider(),
+            text("RENDERING DEFAULTS").size(11).color(p.text_muted),
+            render_defaults_row,
+            self.divider(),
+            text("STORAGE").size(11).color(p.text_muted),
+            self.diag_row("Settings File", &cfg_path),
+            self.diag_row("Favorites Saved", &format!("{} folder(s)", self.app_settings.favorites.len())),
+            status_el,
+        ]
+        .spacing(14)
+        .padding(Padding::from([24, 28]))
+        .max_width(720.0);
+
+        let surface = p.surface;
+        let border = p.border;
+        let boxed = container(card).style(move |_| container::Style {
+            background: Some(Background::Color(surface)),
+            border: Border {
+                color: border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        });
+
+        container(scrollable(
+            container(boxed)
+                .width(Length::Fill)
+                .padding(Padding::from([28, 28]))
+                .align_x(Alignment::Center),
+        ))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_top_bar(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+
+        let sidebar_btn = self.chrome_button(
+            "Folders (B)",
+            self.app_settings.show_sidebar,
+            Message::ToggleSidebar,
+        );
+        let grid_btn = self.chrome_button(
+            "Grid (G)",
+            !self.show_settings && self.view_mode == ViewMode::Grid,
+            Message::SetViewMode(if self.view_mode == ViewMode::Grid {
+                ViewMode::Photo
+            } else {
+                ViewMode::Grid
+            }),
+        );
+
+        let center_info: Element<'_, Message> = if let Some(path) = self.files.get(self.current_index)
+        {
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Photo");
+            let counter = format!("{} / {}", self.current_index + 1, self.files.len());
+            let meta = self.library.get(path);
+
+            let mut title_row = row![
+                text(fname).size(13).color(p.text_primary),
+                text(counter).size(12).color(p.text_muted),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+
+            match meta.flag {
+                CullFlag::Pick => {
+                    title_row = title_row.push(
+                        text("● PICK")
+                            .size(11)
+                            .color(Color::from_rgb8(0x6A, 0xCF, 0x88)),
+                    );
+                }
+                CullFlag::Reject => {
+                    title_row = title_row.push(
+                        text("✕ REJECT")
+                            .size(11)
+                            .color(Color::from_rgb8(0xE0, 0x6C, 0x75)),
+                    );
+                }
+                CullFlag::Unflagged => {}
+            }
+
+            if meta.rating > 0 {
+                let stars = "★".repeat(meta.rating as usize);
+                title_row = title_row.push(text(stars).size(11).color(p.accent));
+            }
+
+            let mut info_col = column![title_row].align_x(Alignment::Center).spacing(2);
+
+            if let Some(photo) = &self.active_photo {
+                if let Some(exif_line) = photo.exif.compact_line() {
+                    info_col = info_col.push(text(exif_line).size(11).color(p.text_secondary));
+                }
+            }
+
+            info_col.into()
+        } else {
+            text("Omaphotos").size(13).color(p.text_secondary).into()
+        };
+
+        let settings_btn = self.chrome_button("Settings", self.show_settings, Message::ToggleSettings);
+
+        let right_controls: Element<'_, Message> = if !self.show_settings && self.view_mode == ViewMode::Photo {
+            let zoom_label = if self.transform.fit_mode {
+                "Fit".to_string()
+            } else {
+                format!("{}%", (self.transform.zoom * 100.0).round() as i32)
+            };
+            let zoom_msg = if self.transform.fit_mode {
+                Message::ZoomActual
+            } else {
+                Message::ZoomFit
+            };
+
+            row![
+                self.chrome_button(&zoom_label, !self.transform.fit_mode, zoom_msg),
+                self.chrome_button("Loupe (Z)", self.settings.loupe_enabled, Message::ToggleLoupe),
+                self.chrome_button(
+                    "Split (W)",
+                    self.settings.split_wipe,
+                    Message::ToggleSplitWipe
+                ),
+                self.chrome_button(
+                    if self.settings.compare_baseline {
+                        "Baseline"
+                    } else {
+                        "Compare (C)"
+                    },
+                    self.settings.compare_baseline,
+                    Message::ToggleCompare
+                ),
+                self.chrome_button("Focus (Tab)", false, Message::ToggleImmersion),
+                self.chrome_button("Filmstrip (T)", self.show_filmstrip, Message::ToggleFilmstrip),
+                self.chrome_button("Inspector (R)", self.show_render_lab, Message::ToggleRenderLab),
+                settings_btn,
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            let visible_count = self.filtered_indices().len();
+            row![
+                text(format!("{} photos", visible_count))
+                    .size(12)
+                    .color(p.text_secondary),
+                settings_btn,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        };
+
+        let bar = row![
+            row![sidebar_btn, grid_btn]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            space::horizontal(),
+            center_info,
+            space::horizontal(),
+            right_controls,
+        ]
+        .align_y(Alignment::Center)
+        .padding(Padding::from([8, 14]));
+
+        let surface = p.surface;
+        let border = p.border;
+        container(bar)
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(surface)),
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn view_grid(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+
+        let mut filter_row = row![].spacing(6).align_y(Alignment::Center);
+        for f in GridFilter::ALL {
+            let count = self
+                .files
+                .iter()
+                .filter(|path| {
+                    self.library
+                        .get(path)
+                        .matches_filter(f, self.camera_filter.as_deref())
+                })
+                .count();
+            let label = format!("{} ({})", f.label(), count);
+            filter_row = filter_row.push(self.chrome_button(
+                &label,
+                self.grid_filter == f,
+                Message::SetGridFilter(f),
+            ));
+        }
+
+        let cameras = self.available_cameras();
+        if cameras.len() > 1 {
+            filter_row = filter_row.push(self.chrome_button(
+                "All Cameras",
+                self.camera_filter.is_none(),
+                Message::SetCameraFilter(None),
+            ));
+            for cam in cameras {
+                let active = self.camera_filter.as_deref() == Some(cam.as_str());
+                filter_row = filter_row.push(self.chrome_button(
+                    &cam,
+                    active,
+                    Message::SetCameraFilter(Some(cam.clone())),
+                ));
+            }
+        }
+
+        // Right-aligned thumbnail size slider
+        let size_control = row![
+            text("Size").size(11).color(p.text_muted),
+            slider(110.0..=360.0_f32, self.grid_thumb_size, Message::SetGridThumbSize)
+                .step(5.0_f32)
+                .width(Length::Fixed(110.0)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        filter_row = filter_row.push(space::horizontal()).push(size_control);
+
+        let surface = p.surface;
+        let border = p.border;
+        let filter_bar = container(filter_row)
+            .width(Length::Fill)
+            .padding(Padding::from([8, 16]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(surface)),
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            });
+
+        let visible = self.filtered_indices();
+        if visible.is_empty() {
+            let empty = container(
+                column![
+                    text("No photos match this filter.")
+                        .size(15)
+                        .color(p.text_secondary),
+                    self.chrome_button(
+                        "Show All Photos",
+                        false,
+                        Message::SetGridFilter(GridFilter::All)
+                    ),
+                ]
+                .spacing(12)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center);
+
+            return column![filter_bar, empty]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        let grid_body = responsive(move |size| self.build_justified_grid(size.width));
+
+        column![filter_bar, grid_body]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn build_justified_grid(&self, available_width: f32) -> Element<'_, Message> {
+        let visible = self.filtered_indices();
+        let pad_x = 16.0_f32;
+        let scrollbar_reserve = 10.0_f32;
+        let target_row_width = (available_width - pad_x * 2.0 - scrollbar_reserve).max(260.0);
+        let target_row_h = self.grid_thumb_size;
+        let gap = 10.0_f32;
+
+        let mut rows_col = column![]
+            .spacing(gap)
+            .padding(Padding::from([16, pad_x as u16]))
+            .width(Length::Fill);
+        let mut current_row: Vec<(usize, f32)> = Vec::new();
+        let mut aspect_sum = 0.0_f32;
+
+        let flush_row = |items: &[(usize, f32)], is_last: bool| -> Element<'_, Message> {
+            let total_gaps = gap * (items.len().saturating_sub(1) as f32);
+            let avail_w = (target_row_width - total_gaps).max(160.0);
+            let sum_ar: f32 = items.iter().map(|(_, ar)| *ar).sum();
+            let row_h = if is_last && (sum_ar * target_row_h) < avail_w * 0.85 {
+                target_row_h
+            } else {
+                (avail_w / sum_ar.max(0.5)).clamp(target_row_h * 0.65, target_row_h * 1.45)
+            };
+
+            let mut r = row![].spacing(gap).align_y(Alignment::Center);
+            let mut used_w = 0.0_f32;
+            for (i, &(idx, ar)) in items.iter().enumerate() {
+                let tile_w = if !is_last && i + 1 == items.len() {
+                    (avail_w - used_w).max(60.0)
+                } else {
+                    (row_h * ar).round().max(60.0)
+                };
+                used_w += tile_w;
+                r = r.push(self.view_grid_tile(idx, tile_w, row_h));
+            }
+            r.into()
+        };
+
+        for idx in visible {
+            let path = &self.files[idx];
+            let ar = self.library.get(path).aspect_ratio();
+            current_row.push((idx, ar));
+            aspect_sum += ar;
+
+            let projected_w =
+                aspect_sum * target_row_h + gap * (current_row.len().saturating_sub(1) as f32);
+            if projected_w >= target_row_width {
+                rows_col = rows_col.push(flush_row(&current_row, false));
+                current_row.clear();
+                aspect_sum = 0.0;
+            }
+        }
+        if !current_row.is_empty() {
+            rows_col = rows_col.push(flush_row(&current_row, true));
+        }
+
+        scrollable(rows_col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_grid_tile(&self, idx: usize, width: f32, height: f32) -> Element<'_, Message> {
+        let p = &self.palette;
+        let path = &self.files[idx];
+        let meta = self.library.get(path);
+        let is_selected = idx == self.current_index;
+
+        let border_color = if is_selected {
+            p.accent
+        } else if meta.flag == CullFlag::Pick {
+            Color::from_rgba(0.42, 0.81, 0.53, 0.75)
+        } else if meta.flag == CullFlag::Reject {
+            Color::from_rgba(0.88, 0.42, 0.46, 0.55)
+        } else {
+            p.border
+        };
+        let border_w = if is_selected || meta.flag != CullFlag::Unflagged {
+            2.0
+        } else {
+            1.0
+        };
+
+        let img_el: Element<'_, Message> = if let Some(handle) = self.thumbnails.get(path) {
+            iced_image(handle.clone())
+                .width(Length::Fixed(width))
+                .height(Length::Fixed(height))
+                .content_fit(iced::ContentFit::Cover)
+                .into()
+        } else {
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("…")
+                .to_string();
+            container(text(fname).size(11).color(p.text_muted))
+                .width(Length::Fixed(width))
+                .height(Length::Fixed(height))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .into()
+        };
+
+        let tile_inner: Element<'_, Message> =
+            if meta.flag != CullFlag::Unflagged || meta.rating > 0 {
+                let mut badge_row = row![].spacing(6).align_y(Alignment::Center);
+                match meta.flag {
+                    CullFlag::Pick => {
+                        badge_row = badge_row.push(
+                            text("● PICK")
+                                .size(10)
+                                .color(Color::from_rgb8(0x6A, 0xCF, 0x88)),
+                        );
+                    }
+                    CullFlag::Reject => {
+                        badge_row = badge_row.push(
+                            text("✕ REJECT")
+                                .size(10)
+                                .color(Color::from_rgb8(0xE0, 0x6C, 0x75)),
+                        );
+                    }
+                    CullFlag::Unflagged => {}
+                }
+                if meta.rating > 0 {
+                    badge_row = badge_row.push(
+                        text("★".repeat(meta.rating as usize))
+                            .size(10)
+                            .color(p.accent),
+                    );
+                }
+                let badge_bg = Color::from_rgba(0.06, 0.06, 0.08, 0.92);
+                column![
+                    img_el,
+                    container(badge_row)
+                        .width(Length::Fixed(width))
+                        .padding(Padding::from([3, 6]))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(badge_bg)),
+                            ..Default::default()
+                        }),
+                ]
+                .into()
+            } else {
+                img_el
+            };
+
+        let surface_el = p.surface_elevated;
+        button(tile_inner)
+            .padding(0)
+            .style(move |_, status| {
+                let b_col = match status {
+                    button::Status::Hovered => Color { a: 1.0, ..border_color },
+                    _ => border_color,
+                };
+                button::Style {
+                    background: Some(Background::Color(surface_el)),
+                    border: Border {
+                        color: b_col,
+                        width: border_w,
+                        radius: 4.0.into(),
+                    },
+                    ..Default::default()
+                }
+            })
+            .on_press(Message::OpenPhotoAt(idx))
+            .into()
+    }
+
+    fn view_photo_stage(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+
+        if self.files.is_empty() {
+            let empty_msg = if let Some(err) = &self.error_message {
+                err.clone()
+            } else if self.folder.is_some() {
+                "No supported photos found in this folder.".to_string()
+            } else {
+                "Pick a folder from the left sidebar or open one to start viewing.".to_string()
+            };
+
+            let accent = p.accent;
+            let accent_text = p.accent_text;
+            let cta = button(text("Open Folder (O)").size(14).color(accent_text))
+                .padding(Padding::from([10, 20]))
+                .style(move |_, status| {
+                    let bg = match status {
+                        button::Status::Hovered => Color { a: 0.9, ..accent },
+                        _ => accent,
+                    };
+                    button::Style {
+                        background: Some(Background::Color(bg)),
+                        text_color: accent_text,
+                        border: Border {
+                            radius: 6.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::OpenFolderDialog);
+
+            let empty = column![
+                space::vertical(),
+                text("Omaphotos").size(26).color(p.text_primary),
+                text(empty_msg).size(14).color(p.text_secondary),
+                cta,
+                text("Shortcuts:  B Folders  ·  G Grid  ·  Z Loupe  ·  W Split Wipe  ·  P/X Pick/Reject  ·  , Settings")
+                    .size(12)
+                    .color(p.text_muted),
+                space::vertical(),
+            ]
+            .spacing(14)
+            .align_x(Alignment::Center)
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+            return container(empty)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        let canvas_widget = shader(PhotoCanvasProgram {
+            photo: self.active_photo.clone(),
+            settings: self.settings,
+            transform: self.transform,
+            bg_color: p.canvas_bg,
+            accent_color: p.accent,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let canvas_el: Element<'_, Message> = Element::from(canvas_widget).map(Message::Canvas);
+
+        if self.settings.compare_baseline {
+            let accent = p.accent;
+            let banner = container(
+                text("BASELINE PREVIEW — Bilinear · sRGB non-linear · No sharpening  (Press C to return)")
+                    .size(12)
+                    .color(p.accent_text),
+            )
+            .padding(Padding::from([5, 12]))
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(accent)),
+                ..Default::default()
+            });
+
+            return column![banner, canvas_el]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        if self.settings.split_wipe {
+            let surface_el = p.surface_elevated;
+            let banner = container(
+                row![
+                    text(format!(
+                        "LEFT: {} + {}",
+                        self.settings.filter_mode.label(),
+                        if self.settings.linear_light {
+                            "Linear-Light"
+                        } else {
+                            "sRGB"
+                        }
+                    ))
+                    .size(11)
+                    .color(p.accent),
+                    space::horizontal(),
+                    text("Drag vertical divider to wipe  ·  Press W to exit")
+                        .size(11)
+                        .color(p.text_muted),
+                    space::horizontal(),
+                    text("RIGHT: Bilinear + sRGB Baseline")
+                        .size(11)
+                        .color(p.text_secondary),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding(Padding::from([5, 14]))
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(surface_el)),
+                ..Default::default()
+            });
+
+            return column![banner, canvas_el]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        if let Some(err) = &self.error_message {
+            let err_bar =
+                container(text(err).size(12).color(Color::from_rgb8(0xF0, 0x80, 0x80)))
+                    .padding(Padding::from([6, 12]))
+                    .width(Length::Fill);
+            return column![err_bar, canvas_el]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        canvas_el
+    }
+
+    fn view_render_lab(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+
+        let hist_section: Element<'_, Message> = if let Some(photo) = &self.active_photo {
+            let border = p.border;
+            container(
+                canvas(HistogramWidget {
+                    data: Arc::clone(&photo.histogram),
+                    bg: p.canvas_bg,
+                })
+                .width(Length::Fill)
+                .height(Length::Fixed(84.0)),
+            )
+            .style(move |_| container::Style {
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+        } else {
+            text("").into()
+        };
+
+        let cur_meta = self
+            .files
+            .get(self.current_index)
+            .map(|path| self.library.get(path))
+            .unwrap_or_default();
+
+        let xmp_badge = if self.app_settings.xmp_sidecars {
+            "CULL & RATE  ·  .XMP ON"
+        } else {
+            "CULL & RATE"
+        };
+
+        let cull_row = row![
+            self.chrome_button(
+                "Pick (P)",
+                cur_meta.flag == CullFlag::Pick,
+                Message::SetCullFlag(if cur_meta.flag == CullFlag::Pick {
+                    CullFlag::Unflagged
+                } else {
+                    CullFlag::Pick
+                })
+            ),
+            self.chrome_button(
+                "Reject (X)",
+                cur_meta.flag == CullFlag::Reject,
+                Message::SetCullFlag(if cur_meta.flag == CullFlag::Reject {
+                    CullFlag::Unflagged
+                } else {
+                    CullFlag::Reject
+                })
+            ),
+        ]
+        .spacing(6);
+
+        let mut stars_row = row![].spacing(4);
+        for s in 1..=5u8 {
+            let active = cur_meta.rating >= s;
+            stars_row = stars_row.push(self.chrome_button("★", active, Message::SetRating(s)));
+        }
+
+        let mut filter_buttons = column![].spacing(6);
+        for mode in FilterMode::ALL {
+            let active = self.settings.filter_mode == mode && !self.settings.compare_baseline;
+            filter_buttons = filter_buttons.push(
+                self.inspector_choice_button(mode.label(), active, Message::SetFilter(mode)),
+            );
+        }
+
+        let filter_desc = text(self.settings.filter_mode.description())
+            .size(11)
+            .color(p.text_muted);
+
+        let linear_row = row![
+            column![
+                text("Linear-Light Resampling")
+                    .size(13)
+                    .color(p.text_primary),
+                text("16-bit float 2-pass separable")
+                    .size(11)
+                    .color(p.text_muted),
+            ]
+            .spacing(2),
+            space::horizontal(),
+            toggler(self.settings.linear_light).on_toggle(Message::ToggleLinearLight),
+        ]
+        .align_y(Alignment::Center);
+
+        let icc_sub = self
+            .active_photo
+            .as_ref()
+            .map(|ph| ph.icc_profile_name.as_str())
+            .unwrap_or("Reads embedded JPEG ICC");
+
+        let icc_row = row![
+            column![
+                text("ICC Color Management").size(13).color(p.text_primary),
+                text(icc_sub).size(11).color(p.text_muted),
+            ]
+            .spacing(2),
+            space::horizontal(),
+            toggler(self.settings.apply_icc).on_toggle(Message::ToggleIcc),
+        ]
+        .align_y(Alignment::Center);
+
+        let sharpen_pct = (self.settings.sharpen * 100.0).round() as i32;
+        let sharpen_block = column![
+            row![
+                text("CAS Micro-Sharpening").size(13).color(p.text_primary),
+                space::horizontal(),
+                text(format!("{}%", sharpen_pct))
+                    .size(12)
+                    .color(p.text_secondary),
+            ]
+            .align_y(Alignment::Center),
+            slider(0.0..=1.0, self.settings.sharpen, Message::SetSharpen).step(0.01_f32),
+            text("Contrast-adaptive output clarity without edge halos")
+                .size(11)
+                .color(p.text_muted),
+        ]
+        .spacing(6);
+
+        let mut diag = column![text("PHOTO & EXIF").size(11).color(p.text_muted)].spacing(5);
+
+        if let Some(photo) = &self.active_photo {
+            let mp = (photo.width as f64 * photo.height as f64) / 1_000_000.0;
+            let mb = photo.file_size_bytes as f64 / (1024.0 * 1024.0);
+            let effective_scale = if self.transform.fit_mode {
+                self.current_fit_zoom()
+            } else {
+                self.transform.zoom
+            };
+
+            diag = diag
+                .push(self.diag_row(
+                    "Resolution",
+                    &format!("{} × {} ({:.1} MP)", photo.width, photo.height, mp),
+                ))
+                .push(self.diag_row("File Size", &format!("{:.2} MB", mb)))
+                .push(self.diag_row("Decode Time", &format!("{:.1} ms", photo.decode_ms)))
+                .push(self.diag_row("Scale Ratio", &format!("{:.2}×", effective_scale)))
+                .push(self.diag_row(
+                    "Color Profile",
+                    if photo.icc_applied {
+                        &photo.icc_profile_name
+                    } else if photo.has_embedded_icc {
+                        "Embedded (Bypassed)"
+                    } else {
+                        "sRGB (Untagged)"
+                    },
+                ));
+
+            if let Some(lens) = &photo.exif.lens {
+                diag = diag.push(self.diag_row("Lens", lens));
+            }
+            if let Some(fl35) = &photo.exif.focal_length_35mm {
+                diag = diag.push(self.diag_row("35mm Equiv", fl35));
+            }
+            if let Some(ev) = &photo.exif.exposure_bias {
+                diag = diag.push(self.diag_row("Exp. Bias", ev));
+            }
+            if let Some(wb) = &photo.exif.white_balance {
+                diag = diag.push(self.diag_row("White Bal.", wb));
+            }
+            if let Some(m) = &photo.exif.metering_mode {
+                diag = diag.push(self.diag_row("Metering", m));
+            }
+            if let Some(date) = &photo.exif.date_taken {
+                diag = diag.push(self.diag_row("Captured", date));
+            }
+        } else if self.loading_active {
+            diag = diag.push(
+                text("Decoding high-precision JPEG…")
+                    .size(12)
+                    .color(p.text_secondary),
+            );
+        } else {
+            diag = diag.push(text("No photo loaded").size(12).color(p.text_muted));
+        }
+
+        let tab_bar = row![
+            self.inspector_choice_button(
+                "Info",
+                self.inspector_tab == InspectorTab::Info,
+                Message::SetInspectorTab(InspectorTab::Info),
+            ),
+            self.inspector_choice_button(
+                "Render Lab",
+                self.inspector_tab == InspectorTab::RenderLab,
+                Message::SetInspectorTab(InspectorTab::RenderLab),
+            ),
+        ]
+        .spacing(6)
+        .width(Length::Fill);
+
+        let tags_section = self.view_tags_section(&cur_meta.tags);
+
+        let content: Element<'_, Message> = match self.inspector_tab {
+            InspectorTab::Info => column![
+                tab_bar,
+                hist_section,
+                text(xmp_badge).size(11).color(p.text_muted),
+                cull_row,
+                stars_row,
+                self.divider(),
+                diag,
+                self.divider(),
+                tags_section,
+            ]
+            .spacing(10)
+            .padding(Padding::from([14, 16]))
+            .into(),
+            InspectorTab::RenderLab => column![
+                tab_bar,
+                text("RESAMPLING FILTER").size(11).color(p.text_muted),
+                filter_buttons,
+                filter_desc,
+                self.divider(),
+                linear_row,
+                icc_row,
+                self.divider(),
+                sharpen_block,
+                self.divider(),
+                self.inspector_choice_button(
+                    "Save as Default",
+                    false,
+                    Message::SaveRenderDefaults
+                ),
+                self.divider(),
+                text("GPU ACCELERATION").size(11).color(p.text_muted),
+                text(&self.gpu_info).size(11).color(p.text_secondary),
+                text("2-pass Rgba16Float shaders · Zero-copy GPU EXIF rotation · Parallel ICC")
+                    .size(10)
+                    .color(p.text_muted),
+            ]
+            .spacing(10)
+            .padding(Padding::from([14, 16]))
+            .into(),
+        };
+
+        let surface = p.surface;
+        let border = p.border;
+        container(scrollable(content))
+            .width(Length::Fixed(304.0))
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(surface)),
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn view_tags_section(&self, current_tags: &[String]) -> Element<'_, Message> {
+        let p = &self.palette;
+
+        let header = row![
+            text("TAGS").size(11).color(p.text_muted),
+            space::horizontal(),
+            if self.editing_tags {
+                self.chrome_button("Done (Esc)", true, Message::StopTagEditing)
+            } else {
+                self.chrome_button("+ Add (A)", false, Message::StartTagEditing)
+            },
+        ]
+        .align_y(Alignment::Center);
+
+        let mut col = column![header].spacing(8);
+
+        // Existing tag pills on this photo
+        if current_tags.is_empty() && !self.editing_tags {
+            col = col.push(
+                text("No tags yet — press A or click + Add")
+                    .size(11)
+                    .color(p.text_muted),
+            );
+        } else if !current_tags.is_empty() {
+            let mut pills = row![].spacing(6).align_y(Alignment::Center);
+            for tag in current_tags {
+                let surface_el = p.surface_elevated;
+                let border = p.border;
+                let fg = p.text_primary;
+                let muted = p.text_muted;
+                let pill = button(
+                    row![
+                        text(tag.clone()).size(11).color(fg),
+                        text("×").size(11).color(muted),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([3, 8]))
+                .style(move |_, status| {
+                    let bg = match status {
+                        button::Status::Hovered => Color::from_rgba(0.88, 0.42, 0.46, 0.25),
+                        _ => surface_el,
+                    };
+                    button::Style {
+                        background: Some(Background::Color(bg)),
+                        border: Border {
+                            color: border,
+                            width: 1.0,
+                            radius: 12.0.into(),
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::RemoveTag(tag.clone()));
+                pills = pills.push(pill);
+            }
+            col = col.push(pills.wrap());
+        }
+
+        // Comma-separated tag input + live duplicate-preventing suggestions
+        if self.editing_tags {
+            let input_row = row![
+                text_input("clouds, sunset, street…", &self.tag_input)
+                    .id(self.tag_input_id.clone())
+                    .on_input(Message::TagInputChanged)
+                    .on_submit(Message::CommitTagInput)
+                    .size(12)
+                    .padding(Padding::from([6, 8]))
+                    .width(Length::Fill),
+                self.chrome_button("Add", true, Message::CommitTagInput),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+            col = col.push(input_row);
+
+            // Extract the active token after the last comma
+            let active_token = self
+                .tag_input
+                .rsplit(',')
+                .next()
+                .unwrap_or("")
+                .trim();
+
+            // Show canonical snap hint if typing a near-duplicate (e.g. "Cloud" when "clouds" exists)
+            if !active_token.is_empty() {
+                if let Some(canon) = self.library.canonicalize_tag(active_token) {
+                    if canon != active_token {
+                        col = col.push(
+                            text(format!("Matches existing tag \"{}\"", canon))
+                                .size(11)
+                                .color(p.accent),
+                        );
+                    }
+                }
+            }
+
+            let suggestions = self.library.suggest_tags(active_token, current_tags);
+            if !suggestions.is_empty() {
+                let label = if active_token.is_empty() {
+                    "Previously used:"
+                } else {
+                    "Suggestions:"
+                };
+                col = col.push(text(label).size(10).color(p.text_muted));
+
+                let mut sug_row = row![].spacing(5).align_y(Alignment::Center);
+                for (sug_tag, count) in suggestions {
+                    let accent = p.accent;
+                    let surface_el = p.surface_elevated;
+                    let fg = p.text_secondary;
+                    let sug_btn = button(
+                        text(format!("+ {} ({})", sug_tag, count))
+                            .size(11)
+                            .color(fg),
+                    )
+                    .padding(Padding::from([3, 7]))
+                    .style(move |_, status| {
+                        let bg = match status {
+                            button::Status::Hovered => Color { a: 0.22, ..accent },
+                            _ => surface_el,
+                        };
+                        button::Style {
+                            background: Some(Background::Color(bg)),
+                            border: Border {
+                                color: Color { a: 0.35, ..accent },
+                                width: 1.0,
+                                radius: 10.0.into(),
+                            },
+                            ..Default::default()
+                        }
+                    })
+                    .on_press(Message::ApplyTagSuggestion(sug_tag));
+                    sug_row = sug_row.push(sug_btn);
+                }
+                col = col.push(sug_row.wrap());
+            }
+        }
+
+        col.into()
+    }
+
+    fn view_filmstrip(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+        let mut strip = row![].spacing(8).align_y(Alignment::Center);
+
+        for idx in self.filtered_indices() {
+            let path = &self.files[idx];
+            let meta = self.library.get(path);
+            let is_active = idx == self.current_index;
+            let border_color = if is_active {
+                p.accent
+            } else if meta.flag == CullFlag::Pick {
+                Color::from_rgba(0.42, 0.81, 0.53, 0.7)
+            } else if meta.flag == CullFlag::Reject {
+                Color::from_rgba(0.88, 0.42, 0.46, 0.5)
+            } else {
+                p.border
+            };
+            let border_w = if is_active { 2.0 } else { 1.0 };
+            let surface_el = p.surface_elevated;
+
+            let thumb_content: Element<'_, Message> = if let Some(handle) = self.thumbnails.get(path)
+            {
+                iced_image(handle.clone())
+                    .height(Length::Fixed(62.0))
+                    .content_fit(iced::ContentFit::Contain)
+                    .into()
+            } else {
+                let label = format!("{}", idx + 1);
+                container(text(label).size(11).color(p.text_muted))
+                    .width(Length::Fixed(82.0))
+                    .height(Length::Fixed(62.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .into()
+            };
+
+            let item = button(thumb_content)
+                .padding(2)
+                .style(move |_, _| button::Style {
+                    background: Some(Background::Color(surface_el)),
+                    border: Border {
+                        color: border_color,
+                        width: border_w,
+                        radius: 4.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .on_press(Message::SelectIndex(idx));
+
+            strip = strip.push(item);
+        }
+
+        let scroll = scrollable(container(strip).padding(Padding::from([8, 12])))
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(4).scroller_width(4),
+            ));
+
+        let surface = p.surface;
+        let border = p.border;
+        container(scroll)
+            .width(Length::Fill)
+            .height(Length::Fixed(86.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(surface)),
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn sidebar_row_button<'a>(
+        &self,
+        label: &str,
+        active: bool,
+        on_press: Message,
+    ) -> Element<'a, Message> {
+        let bg = if active {
+            self.palette.accent
+        } else {
+            Color::TRANSPARENT
+        };
+        let fg = if active {
+            self.palette.accent_text
+        } else {
+            self.palette.text_primary
+        };
+        let hover_bg = if active {
+            self.palette.accent
+        } else {
+            self.palette.surface_elevated
+        };
+
+        button(text(label.to_string()).size(12).color(fg))
+            .width(Length::Fill)
+            .padding(Padding::from([6, 9]))
+            .style(move |_, status| {
+                let cur_bg = match status {
+                    button::Status::Hovered => hover_bg,
+                    _ => bg,
+                };
+                button::Style {
+                    background: Some(Background::Color(cur_bg)),
+                    text_color: fg,
+                    border: Border {
+                        radius: 5.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            })
+            .on_press(on_press)
+            .into()
+    }
+
+    fn chrome_button<'a>(
+        &self,
+        label: &str,
+        active: bool,
+        on_press: Message,
+    ) -> Element<'a, Message> {
+        let bg = if active {
+            self.palette.accent
+        } else {
+            self.palette.surface_elevated
+        };
+        let fg = if active {
+            self.palette.accent_text
+        } else {
+            self.palette.text_primary
+        };
+        let border = self.palette.border;
+
+        button(text(label.to_string()).size(12).color(fg))
+            .padding(Padding::from([5, 10]))
+            .style(move |_, status| {
+                let cur_bg = match status {
+                    button::Status::Hovered => Color { a: 0.88, ..bg },
+                    _ => bg,
+                };
+                button::Style {
+                    background: Some(Background::Color(cur_bg)),
+                    text_color: fg,
+                    border: Border {
+                        color: border,
+                        width: 1.0,
+                        radius: 5.0.into(),
+                    },
+                    ..Default::default()
+                }
+            })
+            .on_press(on_press)
+            .into()
+    }
+
+    fn inspector_choice_button<'a>(
+        &self,
+        label: &str,
+        active: bool,
+        on_press: Message,
+    ) -> Element<'a, Message> {
+        let bg = if active {
+            self.palette.accent
+        } else {
+            self.palette.surface_elevated
+        };
+        let fg = if active {
+            self.palette.accent_text
+        } else {
+            self.palette.text_primary
+        };
+        let border = self.palette.border;
+
+        button(text(label.to_string()).size(12).color(fg))
+            .width(Length::Fill)
+            .padding(Padding::from([7, 12]))
+            .style(move |_, status| {
+                let cur_bg = match status {
+                    button::Status::Hovered => Color { a: 0.9, ..bg },
+                    _ => bg,
+                };
+                button::Style {
+                    background: Some(Background::Color(cur_bg)),
+                    text_color: fg,
+                    border: Border {
+                        color: border,
+                        width: 1.0,
+                        radius: 5.0.into(),
+                    },
+                    ..Default::default()
+                }
+            })
+            .on_press(on_press)
+            .into()
+    }
+
+    fn diag_row<'a>(&self, key: &str, val: &str) -> Element<'a, Message> {
+        row![
+            text(key.to_string())
+                .size(12)
+                .color(self.palette.text_muted),
+            space::horizontal(),
+            text(val.to_string())
+                .size(12)
+                .color(self.palette.text_secondary),
+        ]
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    fn divider<'a>(&self) -> Element<'a, Message> {
+        let border = self.palette.border;
+        container(text(""))
+            .width(Length::Fill)
+            .height(Length::Fixed(1.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(border)),
+                ..Default::default()
+            })
+            .into()
+    }
+}
