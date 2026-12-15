@@ -10,6 +10,7 @@ pub struct AppSettings {
     pub last_folder: Option<PathBuf>,
     pub last_tree_root: Option<PathBuf>,
     pub show_sidebar: bool,
+    pub include_subfolders: bool,
     pub default_filter: FilterMode,
     pub default_linear_light: bool,
     pub default_icc: bool,
@@ -30,6 +31,7 @@ impl Default for AppSettings {
             last_folder: None,
             last_tree_root: None,
             show_sidebar: true,
+            include_subfolders: false,
             default_filter: FilterMode::Lanczos3,
             default_linear_light: true,
             default_icc: true,
@@ -62,6 +64,7 @@ impl AppSettings {
             match key {
                 "xmp_sidecars" => cfg.xmp_sidecars = val == "1" || val == "true",
                 "show_sidebar" => cfg.show_sidebar = val == "1" || val == "true",
+                "include_subfolders" => cfg.include_subfolders = val == "1" || val == "true",
                 "default_linear_light" => cfg.default_linear_light = val == "1" || val == "true",
                 "default_icc" => cfg.default_icc = val == "1" || val == "true",
                 "default_sharpen" => {
@@ -130,6 +133,10 @@ impl AppSettings {
         let mut out = String::from("# omaphotos-settings-v1\n");
         out.push_str(&format!("xmp_sidecars\t{}\n", u8::from(self.xmp_sidecars)));
         out.push_str(&format!("show_sidebar\t{}\n", u8::from(self.show_sidebar)));
+        out.push_str(&format!(
+            "include_subfolders\t{}\n",
+            u8::from(self.include_subfolders)
+        ));
         out.push_str(&format!("default_filter\t{}\n", filter_str));
         out.push_str(&format!(
             "default_linear_light\t{}\n",

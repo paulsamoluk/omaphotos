@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
@@ -118,11 +119,13 @@ pub struct CanvasInteractionState {
 }
 
 pub struct PhotoCanvasProgram {
+    pub slot: usize,
     pub photo: Option<Arc<DecodedPhoto>>,
     pub settings: RenderSettings,
     pub transform: ViewTransform,
     pub bg_color: Color,
     pub accent_color: Color,
+    pub scale_factor_bits: Arc<AtomicU32>,
 }
 
 impl shader::Program<CanvasEvent> for PhotoCanvasProgram {
@@ -290,12 +293,14 @@ impl shader::Program<CanvasEvent> for PhotoCanvasProgram {
         _bounds: Rectangle,
     ) -> Self::Primitive {
         PhotoPrimitive {
+            slot: self.slot.min(1),
             photo: self.photo.clone(),
             settings: self.settings,
             transform: self.transform,
             bg_color: self.bg_color,
             accent_color: self.accent_color,
             hover_local: state.hover_local,
+            scale_factor_bits: Arc::clone(&self.scale_factor_bits),
         }
     }
 }
@@ -371,33 +376,86 @@ struct HorizCacheKey {
 
 #[derive(Debug)]
 pub struct PhotoPrimitive {
+    slot: usize,
     photo: Option<Arc<DecodedPhoto>>,
     settings: RenderSettings,
     transform: ViewTransform,
     bg_color: Color,
     accent_color: Color,
     hover_local: Option<Point>,
+    scale_factor_bits: Arc<AtomicU32>,
 }
 
-pub struct PhotoPipeline {
-    // Pass 1: Horizontal 1D separable filter -> Rgba16Float
-    horiz_pipeline: wgpu::RenderPipeline,
-    horiz_bgl: wgpu::BindGroupLayout,
+struct PhotoSlot {
     horiz_uniform_buf: wgpu::Buffer,
     horiz_tex: wgpu::Texture,
     horiz_view: wgpu::TextureView,
     horiz_size: (u32, u32),
     horiz_cache_key: Option<HorizCacheKey>,
-
-    // Pass 2: Vertical + CAS + Split Wipe + 1:1 Loupe
-    render_pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
     uniform_buffer: wgpu::Buffer,
-    sampler_linear: wgpu::Sampler,
     bind_group: wgpu::BindGroup,
-
     src_view: wgpu::TextureView,
     uploaded_photo_id: Option<u64>,
+}
+
+impl PhotoSlot {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        display_bgl: &wgpu::BindGroupLayout,
+        sampler_linear: &wgpu::Sampler,
+    ) -> Self {
+        let horiz_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("omaphotos_horiz_uniforms"),
+            size: std::mem::size_of::<HorizUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let horiz_tex = create_horiz_texture(device, 1, 1);
+        let horiz_view = horiz_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("omaphotos_uniform_buffer"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let dummy_tex = upload_rgba_texture(device, queue, 1, 1, &[13, 13, 15, 255]);
+        let src_view = dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bind_group = create_display_bind_group(
+            device,
+            display_bgl,
+            &uniform_buffer,
+            &src_view,
+            &horiz_view,
+            sampler_linear,
+        );
+
+        Self {
+            horiz_uniform_buf,
+            horiz_tex,
+            horiz_view,
+            horiz_size: (1, 1),
+            horiz_cache_key: None,
+            uniform_buffer,
+            bind_group,
+            src_view,
+            uploaded_photo_id: None,
+        }
+    }
+}
+
+pub struct PhotoPipeline {
+    horiz_pipeline: wgpu::RenderPipeline,
+    horiz_bgl: wgpu::BindGroupLayout,
+    render_pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler_linear: wgpu::Sampler,
+    /// Two independent GPU slots (0 = main/left, 1 = right in 2-Up compare)
+    slots: [PhotoSlot; 2],
     target_is_srgb: bool,
 }
 
@@ -469,16 +527,6 @@ impl shader::Pipeline for PhotoPipeline {
             multiview: None,
             cache: None,
         });
-
-        let horiz_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("omaphotos_horiz_uniforms"),
-            size: std::mem::size_of::<HorizUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let horiz_tex = create_horiz_texture(device, 1, 1);
-        let horiz_view = horiz_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         // --- Pass 2 (Vertical + Display) ---
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -565,13 +613,6 @@ impl shader::Pipeline for PhotoPipeline {
 
         let target_is_srgb = format.is_srgb();
 
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("omaphotos_uniform_buffer"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         let sampler_linear = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("omaphotos_sampler_linear"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -583,33 +624,18 @@ impl shader::Pipeline for PhotoPipeline {
             ..Default::default()
         });
 
-        let dummy_tex = upload_rgba_texture(device, queue, 1, 1, &[13, 13, 15, 255]);
-        let src_view = dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let bind_group = create_display_bind_group(
-            device,
-            &bind_group_layout,
-            &uniform_buffer,
-            &src_view,
-            &horiz_view,
-            &sampler_linear,
-        );
+        let slots = [
+            PhotoSlot::new(device, queue, &bind_group_layout, &sampler_linear),
+            PhotoSlot::new(device, queue, &bind_group_layout, &sampler_linear),
+        ];
 
         Self {
             horiz_pipeline,
             horiz_bgl,
-            horiz_uniform_buf,
-            horiz_tex,
-            horiz_view,
-            horiz_size: (1, 1),
-            horiz_cache_key: None,
             render_pipeline,
             bind_group_layout,
-            uniform_buffer,
             sampler_linear,
-            bind_group,
-            src_view,
-            uploaded_photo_id: None,
+            slots,
             target_is_srgb,
         }
     }
@@ -627,13 +653,16 @@ impl shader::Primitive for PhotoPrimitive {
         viewport: &shader::Viewport,
     ) {
         let scale = viewport.scale_factor();
+        self.scale_factor_bits
+            .store(scale.to_bits(), Ordering::Relaxed);
         let vp_w = (bounds.width * scale).max(1.0);
         let vp_h = (bounds.height * scale).max(1.0);
 
+        let slot = &mut pipeline.slots[self.slot.min(1)];
         let mut rebuild_display_bg = false;
 
         let (img_w, img_h, raw_w, raw_h, orientation, photo_id) = if let Some(photo) = &self.photo {
-            if pipeline.uploaded_photo_id != Some(photo.id) {
+            if slot.uploaded_photo_id != Some(photo.id) {
                 let tex = upload_rgba_texture(
                     device,
                     queue,
@@ -641,9 +670,9 @@ impl shader::Primitive for PhotoPrimitive {
                     photo.raw_height,
                     &photo.pixels,
                 );
-                pipeline.src_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-                pipeline.uploaded_photo_id = Some(photo.id);
-                pipeline.horiz_cache_key = None;
+                slot.src_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                slot.uploaded_photo_id = Some(photo.id);
+                slot.horiz_cache_key = None;
                 rebuild_display_bg = true;
             }
             (
@@ -682,13 +711,13 @@ impl shader::Primitive for PhotoPrimitive {
                 linear_light: self.settings.linear_light,
             };
 
-            if pipeline.horiz_cache_key != Some(key) {
-                if pipeline.horiz_size != (target_w, disp_h) {
-                    pipeline.horiz_tex = create_horiz_texture(device, target_w, disp_h);
-                    pipeline.horiz_view = pipeline
+            if slot.horiz_cache_key != Some(key) {
+                if slot.horiz_size != (target_w, disp_h) {
+                    slot.horiz_tex = create_horiz_texture(device, target_w, disp_h);
+                    slot.horiz_view = slot
                         .horiz_tex
                         .create_view(&wgpu::TextureViewDescriptor::default());
-                    pipeline.horiz_size = (target_w, disp_h);
+                    slot.horiz_size = (target_w, disp_h);
                     rebuild_display_bg = true;
                 }
 
@@ -703,11 +732,7 @@ impl shader::Primitive for PhotoPrimitive {
                     _pad1: 0,
                     _pad2: 0,
                 };
-                queue.write_buffer(
-                    &pipeline.horiz_uniform_buf,
-                    0,
-                    bytemuck::bytes_of(&h_uniforms),
-                );
+                queue.write_buffer(&slot.horiz_uniform_buf, 0, bytemuck::bytes_of(&h_uniforms));
 
                 let horiz_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("omaphotos_horiz_bg"),
@@ -715,24 +740,23 @@ impl shader::Primitive for PhotoPrimitive {
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: pipeline.horiz_uniform_buf.as_entire_binding(),
+                            resource: slot.horiz_uniform_buf.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&pipeline.src_view),
+                            resource: wgpu::BindingResource::TextureView(&slot.src_view),
                         },
                     ],
                 });
 
-                let mut encoder =
-                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("omaphotos_horiz_pass_encoder"),
-                    });
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("omaphotos_horiz_pass_encoder"),
+                });
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("omaphotos_horiz_pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &pipeline.horiz_view,
+                            view: &slot.horiz_view,
                             resolve_target: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -749,17 +773,17 @@ impl shader::Primitive for PhotoPrimitive {
                     pass.draw(0..3, 0..1);
                 }
                 queue.submit(Some(encoder.finish()));
-                pipeline.horiz_cache_key = Some(key);
+                slot.horiz_cache_key = Some(key);
             }
         }
 
         if rebuild_display_bg {
-            pipeline.bind_group = create_display_bind_group(
+            slot.bind_group = create_display_bind_group(
                 device,
                 &pipeline.bind_group_layout,
-                &pipeline.uniform_buffer,
-                &pipeline.src_view,
-                &pipeline.horiz_view,
+                &slot.uniform_buffer,
+                &slot.src_view,
+                &slot.horiz_view,
                 &pipeline.sampler_linear,
             );
         }
@@ -784,7 +808,7 @@ impl shader::Primitive for PhotoPrimitive {
             viewport_size: [vp_w, vp_h],
             image_size: [img_w, img_h],
             raw_size: [raw_w, raw_h],
-            horiz_size: [pipeline.horiz_size.0 as f32, pipeline.horiz_size.1 as f32],
+            horiz_size: [slot.horiz_size.0 as f32, slot.horiz_size.1 as f32],
             pan,
             cursor_phys,
             zoom: effective_zoom,
@@ -813,12 +837,13 @@ impl shader::Primitive for PhotoPrimitive {
             ],
         };
 
-        queue.write_buffer(&pipeline.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        queue.write_buffer(&slot.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
     fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
+        let slot = &pipeline.slots[self.slot.min(1)];
         render_pass.set_pipeline(&pipeline.render_pipeline);
-        render_pass.set_bind_group(0, &pipeline.bind_group, &[]);
+        render_pass.set_bind_group(0, &slot.bind_group, &[]);
         render_pass.draw(0..3, 0..1);
         true
     }

@@ -79,7 +79,14 @@ impl PhotoMeta {
         }
     }
 
-    pub fn matches_filter(&self, filter: GridFilter, camera_filter: Option<&str>) -> bool {
+    pub fn matches_filter(
+        &self,
+        filter: GridFilter,
+        camera_filter: Option<&str>,
+        tag_filter: Option<&str>,
+        search_query: &str,
+        path: &Path,
+    ) -> bool {
         let flag_ok = match filter {
             GridFilter::All => true,
             GridFilter::Picks => self.flag == CullFlag::Pick,
@@ -91,10 +98,35 @@ impl PhotoMeta {
             return false;
         }
         if let Some(cam) = camera_filter {
-            self.camera.as_deref() == Some(cam)
-        } else {
-            true
+            if self.camera.as_deref() != Some(cam) {
+                return false;
+            }
         }
+        if let Some(tag) = tag_filter {
+            let tl = tag.to_ascii_lowercase();
+            if !self.tags.iter().any(|t| t.to_ascii_lowercase() == tl) {
+                return false;
+            }
+        }
+        let q = search_query.trim().to_ascii_lowercase();
+        if !q.is_empty() {
+            let fname_match = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().contains(&q));
+            let tag_match = self
+                .tags
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains(&q));
+            let cam_match = self
+                .camera
+                .as_deref()
+                .is_some_and(|c| c.to_ascii_lowercase().contains(&q));
+            if !(fname_match || tag_match || cam_match) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -339,6 +371,12 @@ impl LibraryIndex {
 
     pub fn merge_xmp_tags(&mut self, path: &Path, xmp_tags: &[String]) {
         let _ = self.add_tags(path, xmp_tags);
+    }
+
+    pub fn remove_entry(&mut self, path: &Path) {
+        if self.entries.remove(path).is_some() {
+            self.save();
+        }
     }
 
     pub fn update_photo_info(

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Omaphotos
+Comment=High-precision JPEG photo viewer, culler, and SD card importer
+Exec=/home/psamoluk/.local/bin/omaphotos %U
+Icon=omaphotos
+Terminal=false
+Categories=Graphics;Photography;Viewer;
+MimeType=image/jpeg;image/png;image/webp;image/tiff;image/bmp;
+StartupWMClass=omaphotos
+Keywords=photo;photos;jpeg;image;viewer;gallery;camera;import;

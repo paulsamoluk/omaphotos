@@ -1,5 +1,6 @@
 mod app;
 mod decoder;
+mod export;
 mod histogram;
 mod import;
 mod library;

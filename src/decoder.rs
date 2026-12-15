@@ -139,30 +139,51 @@ pub fn is_jpeg(path: &Path) -> bool {
     matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "jpe")
 }
 
-pub fn scan_folder(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && is_supported_image(p))
-        .collect();
+pub fn scan_folder_with_options(dir: &Path, include_subfolders: bool) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    collect_images_recursive(dir, include_subfolders, 0, &mut files);
 
     files.sort_by(|a, b| {
-        let a_name = a
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let b_name = b
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        a_name.cmp(&b_name)
+        let a_key = a.to_string_lossy().to_ascii_lowercase();
+        let b_key = b.to_string_lossy().to_ascii_lowercase();
+        a_key.cmp(&b_key)
     });
     files
+}
+
+fn collect_images_recursive(
+    dir: &Path,
+    recursive: bool,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            if recursive
+                && !matches!(
+                    name,
+                    "$RECYCLE.BIN" | "System Volume Information" | "Recovery" | "lost+found"
+                )
+            {
+                collect_images_recursive(&path, true, depth + 1, out);
+            }
+        } else if path.is_file() && is_supported_image(&path) {
+            out.push(path);
+        }
+    }
 }
 
 pub fn decode_photo(path: &Path, id: u64, apply_icc: bool) -> Result<DecodedPhoto, String> {

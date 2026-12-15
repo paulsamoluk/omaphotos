@@ -1,7 +1,7 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use iced::event;
 use iced::keyboard::{self, Key, Modifiers, key::Named};
@@ -12,7 +12,10 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Border, Color, Element, Event, Length, Padding, Subscription, Task};
 
-use crate::decoder::{DecodedPhoto, ThumbnailData, decode_photo, generate_thumbnail, scan_folder};
+use crate::decoder::{
+    DecodedPhoto, ThumbnailData, decode_photo, generate_thumbnail, scan_folder_with_options,
+};
+use crate::export::{ExportSummary, TrashSummary, export_photos, move_to_trash};
 use crate::histogram::HistogramWidget;
 use crate::import::{
     ImportCandidate, ImportSummary, execute_import, refresh_duplicate_flags, scan_import_source,
@@ -38,6 +41,7 @@ fn next_photo_id() -> u64 {
 pub enum ViewMode {
     Grid,
     Photo,
+    Compare,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +61,7 @@ pub enum Message {
     ToggleFavoriteCurrent,
     RemoveFavorite(PathBuf),
     RefreshDrives,
+    ToggleIncludeSubfolders,
     ToggleSidebar,
     ToggleSettings,
     ToggleImport,
@@ -100,7 +105,7 @@ pub enum Message {
         icc_enabled: bool,
         result: Result<Arc<DecodedPhoto>, String>,
     },
-    ThumbnailDecoded(Result<ThumbnailData, String>),
+    ThumbnailDecoded(u64, Result<ThumbnailData, String>),
     Canvas(CanvasEvent),
     SetFilter(FilterMode),
     ToggleLinearLight(bool),
@@ -119,7 +124,10 @@ pub enum Message {
     ZoomActual,
     ZoomStep(f32),
     SetCullFlag(CullFlag),
+    SetCullFlagAt(usize, CullFlag),
     SetRating(u8),
+    ToggleTwoUpCompare,
+    CompareStepRight(isize),
     StartTagEditing,
     StopTagEditing,
     TagInputChanged(String),
@@ -128,7 +136,19 @@ pub enum Message {
     RemoveTag(String),
     SetGridFilter(GridFilter),
     SetCameraFilter(Option<String>),
+    SetTagFilter(Option<String>),
+    StartSearch,
+    StopSearch,
+    SearchQueryChanged(String),
     ResetGridFilters,
+    ExportPicksDialog,
+    ExportPicksDestChosen(Option<PathBuf>),
+    ExportFinished(Result<ExportSummary, String>),
+    RequestTrashRejects,
+    CancelTrashRejects,
+    ConfirmTrashRejects,
+    TrashFinished(Result<TrashSummary, String>),
+    ClearActionNotice,
     SetGridThumbSize(f32),
     ModifiersChanged(Modifiers),
     KeyPressed(Key, Modifiers),
@@ -190,6 +210,8 @@ pub struct OmaphotosApp {
     files: Vec<PathBuf>,
     current_index: usize,
     active_photo: Option<Arc<DecodedPhoto>>,
+    compare_right_index: usize,
+    compare_right_photo: Option<Arc<DecodedPhoto>>,
     loading_active: bool,
     error_message: Option<String>,
 
@@ -199,13 +221,22 @@ pub struct OmaphotosApp {
 
     /// Disk-backed thumbnails for Grid View & Filmstrip
     thumbnails: HashMap<PathBuf, iced_image::Handle>,
+    thumb_queue: VecDeque<PathBuf>,
+    thumb_generation: Arc<AtomicU64>,
 
     settings: RenderSettings,
     transform: ViewTransform,
     viewport_logical: [f32; 2],
+    scale_factor_bits: Arc<AtomicU32>,
 
     grid_filter: GridFilter,
     camera_filter: Option<String>,
+    tag_filter: Option<String>,
+    search_query: String,
+    editing_search: bool,
+    search_input_id: iced::widget::Id,
+    confirm_trash_rejects: bool,
+    action_notice: Option<String>,
     grid_thumb_size: f32,
     grid_selected: HashSet<usize>,
     grid_anchor: Option<usize>,
@@ -267,16 +298,27 @@ impl OmaphotosApp {
             files: Vec::new(),
             current_index: 0,
             active_photo: None,
+            compare_right_index: 0,
+            compare_right_photo: None,
             loading_active: false,
             error_message: None,
             photo_cache: HashMap::new(),
             in_flight_decodes: HashSet::new(),
             thumbnails: HashMap::new(),
+            thumb_queue: VecDeque::new(),
+            thumb_generation: Arc::new(AtomicU64::new(0)),
             settings: initial_render,
             transform: ViewTransform::default(),
             viewport_logical: [1200.0, 800.0],
+            scale_factor_bits: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             grid_filter: GridFilter::All,
             camera_filter: None,
+            tag_filter: None,
+            search_query: String::new(),
+            editing_search: false,
+            search_input_id: iced::widget::Id::new("omaphotos_search_input"),
+            confirm_trash_rejects: false,
+            action_notice: None,
             grid_thumb_size: 210.0,
             grid_selected: HashSet::new(),
             grid_anchor: None,
@@ -339,13 +381,14 @@ impl OmaphotosApp {
                 cur = anc.parent();
             }
 
+            let recursive = app.app_settings.include_subfolders;
             if path.is_file() {
-                let files = scan_folder(&target_dir);
+                let files = scan_folder_with_options(&target_dir, recursive);
                 let idx = files.iter().position(|p| p == &path).unwrap_or(0);
                 app.view_mode = ViewMode::Photo;
                 app.open_folder_with_index(target_dir, files, idx, false)
             } else {
-                let files = scan_folder(&target_dir);
+                let files = scan_folder_with_options(&target_dir, recursive);
                 app.view_mode = ViewMode::Grid;
                 app.open_folder_with_index(target_dir, files, 0, false)
             }
@@ -370,11 +413,19 @@ impl OmaphotosApp {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let kb = keyboard::listen().filter_map(|event| match event {
-            keyboard::Event::KeyPressed { key, modifiers, .. } => {
-                Some(Message::KeyPressed(key, modifiers))
+        let kb = event::listen_with(|ev, status, _window| match ev {
+            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                // Only fire global shortcuts when no text_input captured the key,
+                // except Escape which always dismisses active text inputs / overlays.
+                if status == event::Status::Ignored
+                    || matches!(key.as_ref(), Key::Named(Named::Escape))
+                {
+                    Some(Message::KeyPressed(key, modifiers))
+                } else {
+                    None
+                }
             }
-            keyboard::Event::ModifiersChanged(modifiers) => {
+            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 Some(Message::ModifiersChanged(modifiers))
             }
             _ => None,
@@ -445,14 +496,27 @@ impl OmaphotosApp {
 
         self.files = files;
         self.current_index = index.min(self.files.len().saturating_sub(1));
+        self.compare_right_index = if self.files.len() > 1 {
+            (self.current_index + 1) % self.files.len()
+        } else {
+            self.current_index
+        };
         self.active_photo = None;
+        self.compare_right_photo = None;
         self.error_message = None;
         self.photo_cache.clear();
         self.in_flight_decodes.clear();
         self.thumbnails.clear();
+        self.thumb_queue.clear();
+        let generation = self.thumb_generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.transform = ViewTransform::default();
         self.grid_filter = GridFilter::All;
         self.camera_filter = None;
+        self.tag_filter = None;
+        self.search_query.clear();
+        self.editing_search = false;
+        self.confirm_trash_rejects = false;
+        self.action_notice = None;
         self.grid_selected.clear();
         self.grid_anchor = None;
         self.editing_batch_tags = false;
@@ -467,23 +531,39 @@ impl OmaphotosApp {
         let mut tasks = Vec::new();
         tasks.push(self.load_current_and_neighbors());
 
-        // Bounded concurrency (4 workers) so large folders of high-MP JPEGs stay lean on RAM
-        let thumb_sem = Arc::new(tokio::sync::Semaphore::new(4));
-        let thumb_paths: Vec<PathBuf> = self.files.iter().take(160).cloned().collect();
-        for p in thumb_paths {
-            let sem = Arc::clone(&thumb_sem);
-            tasks.push(Task::perform(
-                async move {
-                    let _permit = sem.acquire_owned().await;
-                    tokio::task::spawn_blocking(move || generate_thumbnail(&p, 220))
-                        .await
-                        .unwrap_or_else(|e| Err(e.to_string()))
-                },
-                Message::ThumbnailDecoded,
-            ));
+        // Stream ALL thumbnails in the folder (no hard cap) with bounded concurrency (6 workers)
+        // and generation-based instant cancellation when switching folders.
+        self.thumb_queue = self.files.iter().cloned().collect();
+        const THUMB_WORKERS: usize = 6;
+        for _ in 0..THUMB_WORKERS {
+            if let Some(t) = self.spawn_next_thumbnail(generation) {
+                tasks.push(t);
+            }
         }
 
         Task::batch(tasks)
+    }
+
+    fn spawn_next_thumbnail(&mut self, generation: u64) -> Option<Task<Message>> {
+        let path = self.thumb_queue.pop_front()?;
+        let gen_counter = Arc::clone(&self.thumb_generation);
+        Some(Task::perform(
+            async move {
+                if gen_counter.load(Ordering::Relaxed) != generation {
+                    return (generation, Err("cancelled".to_string()));
+                }
+                let res = tokio::task::spawn_blocking(move || {
+                    if gen_counter.load(Ordering::Relaxed) != generation {
+                        return Err("cancelled".to_string());
+                    }
+                    generate_thumbnail(&path, 220)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                (generation, res)
+            },
+            |(g, res)| Message::ThumbnailDecoded(g, res),
+        ))
     }
 
     fn filtered_indices(&self) -> Vec<usize> {
@@ -491,9 +571,13 @@ impl OmaphotosApp {
             .iter()
             .enumerate()
             .filter(|(_, p)| {
-                self.library
-                    .get(p)
-                    .matches_filter(self.grid_filter, self.camera_filter.as_deref())
+                self.library.get(p).matches_filter(
+                    self.grid_filter,
+                    self.camera_filter.as_deref(),
+                    self.tag_filter.as_deref(),
+                    &self.search_query,
+                    p,
+                )
             })
             .map(|(i, _)| i)
             .collect()
@@ -507,6 +591,32 @@ impl OmaphotosApp {
             }
         }
         cams.into_iter().collect()
+    }
+
+    fn available_folder_tags(&self) -> Vec<String> {
+        let mut tags = BTreeSet::new();
+        for p in &self.files {
+            for t in self.library.get(p).tags {
+                tags.insert(t);
+            }
+        }
+        tags.into_iter().collect()
+    }
+
+    fn load_compare_right(&mut self) -> Task<Message> {
+        let Some(right_path) = self.files.get(self.compare_right_index).cloned() else {
+            self.compare_right_photo = None;
+            return Task::none();
+        };
+        let icc = self.settings.apply_icc;
+        if let Some(cached) = self.photo_cache.get(&(right_path.clone(), icc)).cloned() {
+            self.compare_right_photo = Some(cached);
+            Task::none()
+        } else if !self.in_flight_decodes.contains(&(right_path.clone(), icc)) {
+            self.spawn_decode(right_path, icc)
+        } else {
+            Task::none()
+        }
     }
 
     fn load_current_and_neighbors(&mut self) -> Task<Message> {
@@ -568,8 +678,12 @@ impl OmaphotosApp {
         let Some(photo) = &self.active_photo else {
             return 1.0;
         };
-        let avail_w = (self.viewport_logical[0] - 40.0).max(1.0);
-        let avail_h = (self.viewport_logical[1] - 40.0).max(1.0);
+        let scale = f32::from_bits(self.scale_factor_bits.load(Ordering::Relaxed)).max(0.5);
+        let vp_w = (self.viewport_logical[0] * scale).max(1.0);
+        let vp_h = (self.viewport_logical[1] * scale).max(1.0);
+        let margin = 20.0 * scale;
+        let avail_w = (vp_w - margin * 2.0).max(1.0);
+        let avail_h = (vp_h - margin * 2.0).max(1.0);
         (avail_w / photo.width as f32)
             .min(avail_h / photo.height as f32)
             .min(1.0)
@@ -620,7 +734,7 @@ impl OmaphotosApp {
                     self.show_settings = false;
                     self.import.open = false;
                     self.immersion_mode = false;
-                    let files = scan_folder(&dir);
+                    let files = scan_folder_with_options(&dir, self.app_settings.include_subfolders);
                     return self.open_folder_with_index(dir, files, 0, true);
                 }
             }
@@ -631,7 +745,7 @@ impl OmaphotosApp {
                     self.show_settings = false;
                     self.import.open = false;
                     self.immersion_mode = false;
-                    let files = scan_folder(&dir);
+                    let files = scan_folder_with_options(&dir, self.app_settings.include_subfolders);
                     return self.open_folder_with_index(dir, files, 0, false);
                 }
             }
@@ -647,7 +761,8 @@ impl OmaphotosApp {
                 if let Some(parent) = self.tree_root.parent().map(|p| p.to_path_buf()) {
                     let prev_root = self.tree_root.clone();
                     self.view_mode = ViewMode::Grid;
-                    let files = scan_folder(&parent);
+                    let files =
+                        scan_folder_with_options(&parent, self.app_settings.include_subfolders);
                     let task = self.open_folder_with_index(parent, files, 0, true);
                     self.ensure_dir_children(&prev_root);
                     self.expanded_dirs.insert(prev_root);
@@ -672,6 +787,15 @@ impl OmaphotosApp {
                 let expanded: Vec<PathBuf> = self.expanded_dirs.iter().cloned().collect();
                 for d in expanded {
                     self.ensure_dir_children(&d);
+                }
+            }
+            Message::ToggleIncludeSubfolders => {
+                self.app_settings.include_subfolders = !self.app_settings.include_subfolders;
+                self.app_settings.save();
+                if let Some(dir) = self.folder.clone() {
+                    let files =
+                        scan_folder_with_options(&dir, self.app_settings.include_subfolders);
+                    return self.open_folder_with_index(dir, files, 0, false);
                 }
             }
             Message::ToggleSidebar => {
@@ -756,7 +880,7 @@ impl OmaphotosApp {
                 refresh_duplicate_flags(&mut candidates, &dest, true);
 
                 let thumb_paths: Vec<PathBuf> =
-                    candidates.iter().take(160).map(|c| c.path.clone()).collect();
+                    candidates.iter().map(|c| c.path.clone()).collect();
                 self.import.candidates = candidates;
 
                 let sem = Arc::new(tokio::sync::Semaphore::new(4));
@@ -933,7 +1057,7 @@ impl OmaphotosApp {
             Message::ImportOpenDestination(dir) => {
                 self.import.open = false;
                 self.view_mode = ViewMode::Grid;
-                let files = scan_folder(&dir);
+                let files = scan_folder_with_options(&dir, self.app_settings.include_subfolders);
                 return self.open_folder_with_index(dir, files, 0, true);
             }
             Message::SetXmpSidecars(enabled) => {
@@ -1209,13 +1333,22 @@ impl OmaphotosApp {
                                 self.photo_cache.remove(&evict);
                             }
                         }
+                        let is_compare_right = self
+                            .files
+                            .get(self.compare_right_index)
+                            .is_some_and(|p| p == &path)
+                            && self.settings.apply_icc == icc_enabled;
+
                         self.photo_cache
                             .insert((path, icc_enabled), Arc::clone(&photo));
 
                         if is_still_current {
-                            self.active_photo = Some(photo);
+                            self.active_photo = Some(Arc::clone(&photo));
                             self.loading_active = false;
                             self.error_message = None;
+                        }
+                        if is_compare_right {
+                            self.compare_right_photo = Some(photo);
                         }
                     }
                     Err(err) => {
@@ -1226,31 +1359,39 @@ impl OmaphotosApp {
                     }
                 }
             }
-            Message::ThumbnailDecoded(Ok(thumb)) => {
-                if thumb.orig_width > 0 && thumb.orig_height > 0 {
-                    self.library.update_photo_info(
-                        &thumb.path,
-                        thumb.orig_width,
-                        thumb.orig_height,
-                        thumb.camera,
-                        thumb.date_taken,
-                    );
-                } else {
-                    let existing = self.library.get(&thumb.path);
-                    if existing.width == 0 || existing.height == 0 {
+            Message::ThumbnailDecoded(generation, result) => {
+                if generation != self.thumb_generation.load(Ordering::Relaxed) {
+                    return Task::none();
+                }
+                if let Ok(thumb) = result {
+                    if thumb.orig_width > 0 && thumb.orig_height > 0 {
                         self.library.update_photo_info(
                             &thumb.path,
-                            thumb.width,
-                            thumb.height,
-                            None,
-                            None,
+                            thumb.orig_width,
+                            thumb.orig_height,
+                            thumb.camera,
+                            thumb.date_taken,
                         );
+                    } else {
+                        let existing = self.library.get(&thumb.path);
+                        if existing.width == 0 || existing.height == 0 {
+                            self.library.update_photo_info(
+                                &thumb.path,
+                                thumb.width,
+                                thumb.height,
+                                None,
+                                None,
+                            );
+                        }
                     }
+                    let handle =
+                        iced_image::Handle::from_rgba(thumb.width, thumb.height, thumb.rgba);
+                    self.thumbnails.insert(thumb.path, handle);
                 }
-                let handle = iced_image::Handle::from_rgba(thumb.width, thumb.height, thumb.rgba);
-                self.thumbnails.insert(thumb.path, handle);
+                if let Some(next_task) = self.spawn_next_thumbnail(generation) {
+                    return next_task;
+                }
             }
-            Message::ThumbnailDecoded(Err(_)) => {}
             Message::Canvas(ev) => match ev {
                 CanvasEvent::ViewportMeasured { logical_size } => {
                     self.viewport_logical = logical_size;
@@ -1387,6 +1528,60 @@ impl OmaphotosApp {
                     self.maybe_write_xmp(&path);
                 }
             }
+            Message::SetCullFlagAt(idx, flag) => {
+                if let Some(path) = self.files.get(idx).cloned() {
+                    self.library.set_flag(&path, flag);
+                    self.maybe_write_xmp(&path);
+                }
+            }
+            Message::ToggleTwoUpCompare => {
+                if self.files.len() < 2 {
+                    return Task::none();
+                }
+                if self.view_mode == ViewMode::Compare {
+                    self.view_mode = ViewMode::Photo;
+                } else {
+                    // If exactly 2 photos are selected in Grid View, compare those exact 2!
+                    let mut sel: Vec<usize> = self.grid_selected.iter().copied().collect();
+                    sel.sort_unstable();
+                    if sel.len() >= 2 {
+                        self.current_index = sel[0];
+                        self.compare_right_index = sel[1];
+                    } else {
+                        let visible = self.filtered_indices();
+                        let pos = visible
+                            .iter()
+                            .position(|&i| i == self.current_index)
+                            .unwrap_or(0);
+                        let next_pos = (pos + 1) % visible.len().max(1);
+                        self.compare_right_index = visible
+                            .get(next_pos)
+                            .copied()
+                            .unwrap_or((self.current_index + 1) % self.files.len());
+                    }
+                    self.view_mode = ViewMode::Compare;
+                    self.show_settings = false;
+                    self.import.open = false;
+                    self.immersion_mode = false;
+                    self.transform = ViewTransform::default();
+                    let t1 = self.load_current_and_neighbors();
+                    let t2 = self.load_compare_right();
+                    return Task::batch([t1, t2]);
+                }
+            }
+            Message::CompareStepRight(delta) => {
+                let visible = self.filtered_indices();
+                if visible.len() > 1 {
+                    let pos = visible
+                        .iter()
+                        .position(|&i| i == self.compare_right_index)
+                        .unwrap_or(0);
+                    let next_pos =
+                        (pos as isize + delta).rem_euclid(visible.len() as isize) as usize;
+                    self.compare_right_index = visible[next_pos];
+                    return self.load_compare_right();
+                }
+            }
             Message::SetRating(stars) => {
                 if let Some(path) = self.files.get(self.current_index).cloned() {
                     let cur = self.library.get(&path).rating;
@@ -1458,9 +1653,157 @@ impl OmaphotosApp {
             Message::SetCameraFilter(cam) => {
                 self.camera_filter = cam;
             }
+            Message::SetTagFilter(tag) => {
+                self.tag_filter = tag;
+            }
+            Message::StartSearch => {
+                self.editing_search = true;
+                self.view_mode = ViewMode::Grid;
+                return operation::focus(self.search_input_id.clone());
+            }
+            Message::StopSearch => {
+                self.editing_search = false;
+            }
+            Message::SearchQueryChanged(q) => {
+                self.search_query = q;
+            }
             Message::ResetGridFilters => {
                 self.grid_filter = GridFilter::All;
                 self.camera_filter = None;
+                self.tag_filter = None;
+                self.search_query.clear();
+                self.editing_search = false;
+            }
+            Message::ExportPicksDialog => {
+                let start_dir = self
+                    .folder
+                    .clone()
+                    .or_else(default_pictures_dir)
+                    .unwrap_or_else(|| self.tree_root.clone());
+                return Task::perform(
+                    async move {
+                        let mut dlg = rfd::AsyncFileDialog::new()
+                            .set_title("Choose Destination Folder to Export Picks");
+                        if start_dir.is_dir() {
+                            dlg = dlg.set_directory(&start_dir);
+                        }
+                        dlg.pick_folder().await.map(|h| h.path().to_path_buf())
+                    },
+                    Message::ExportPicksDestChosen,
+                );
+            }
+            Message::ExportPicksDestChosen(Some(dest)) => {
+                let picks: Vec<PathBuf> = self
+                    .files
+                    .iter()
+                    .filter(|p| self.library.get(p).flag == CullFlag::Pick)
+                    .cloned()
+                    .collect();
+                if picks.is_empty() {
+                    return Task::none();
+                }
+                self.action_notice = Some(format!("Exporting {} pick(s)…", picks.len()));
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || export_photos(picks, dest))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Message::ExportFinished,
+                );
+            }
+            Message::ExportPicksDestChosen(None) => {}
+            Message::ExportFinished(res) => match res {
+                Ok(summary) => {
+                    let folder_name = summary
+                        .dest_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("destination");
+                    self.action_notice = Some(if summary.failed == 0 {
+                        format!(
+                            "Exported {} pick{} to \"{}\"",
+                            summary.exported,
+                            if summary.exported == 1 { "" } else { "s" },
+                            folder_name
+                        )
+                    } else {
+                        format!(
+                            "Exported {} pick{} ({} failed) to \"{}\"",
+                            summary.exported,
+                            if summary.exported == 1 { "" } else { "s" },
+                            summary.failed,
+                            folder_name
+                        )
+                    });
+                }
+                Err(e) => {
+                    self.action_notice = Some(format!("Export failed: {}", e));
+                }
+            },
+            Message::RequestTrashRejects => {
+                self.confirm_trash_rejects = true;
+            }
+            Message::CancelTrashRejects => {
+                self.confirm_trash_rejects = false;
+            }
+            Message::ConfirmTrashRejects => {
+                self.confirm_trash_rejects = false;
+                let rejects: Vec<PathBuf> = self
+                    .files
+                    .iter()
+                    .filter(|p| self.library.get(p).flag == CullFlag::Reject)
+                    .cloned()
+                    .collect();
+                if rejects.is_empty() {
+                    return Task::none();
+                }
+                self.action_notice = Some(format!("Moving {} rejected photo(s) to Trash…", rejects.len()));
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || move_to_trash(rejects))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Message::TrashFinished,
+                );
+            }
+            Message::TrashFinished(res) => match res {
+                Ok(summary) => {
+                    for p in &summary.trashed_paths {
+                        self.library.remove_entry(p);
+                        self.thumbnails.remove(p);
+                        self.photo_cache.retain(|(cp, _), _| cp != p);
+                    }
+                    let trashed_set: HashSet<PathBuf> =
+                        summary.trashed_paths.into_iter().collect();
+                    self.files.retain(|p| !trashed_set.contains(p));
+                    self.grid_selected.clear();
+                    if self.current_index >= self.files.len() {
+                        self.current_index = self.files.len().saturating_sub(1);
+                    }
+                    self.action_notice = Some(if summary.failed == 0 {
+                        format!(
+                            "Moved {} rejected photo{} to OS Trash",
+                            summary.trashed,
+                            if summary.trashed == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        format!(
+                            "Moved {} photo{} to Trash ({} failed)",
+                            summary.trashed,
+                            if summary.trashed == 1 { "" } else { "s" },
+                            summary.failed
+                        )
+                    });
+                    return self.load_current_and_neighbors();
+                }
+                Err(e) => {
+                    self.action_notice = Some(format!("Trash failed: {}", e));
+                }
+            },
+            Message::ClearActionNotice => {
+                self.action_notice = None;
             }
             Message::SetGridThumbSize(size) => {
                 self.grid_thumb_size = size.clamp(110.0, 360.0);
@@ -1470,144 +1813,193 @@ impl OmaphotosApp {
             }
             Message::KeyPressed(key, modifiers) => {
                 self.modifiers = modifiers;
-                // While typing in a tag input or using the Import dialog, never hijack letter/number shortcuts!
-                if self.editing_tags {
-                    if matches!(key.as_ref(), Key::Named(Named::Escape)) {
+
+                // Escape always dismisses active text inputs / Import dialog first.
+                if matches!(key.as_ref(), Key::Named(Named::Escape)) {
+                    if self.editing_tags {
                         self.editing_tags = false;
                         self.tag_input.clear();
+                        return Task::none();
                     }
-                    return Task::none();
-                }
-                if self.editing_batch_tags {
-                    if matches!(key.as_ref(), Key::Named(Named::Escape)) {
+                    if self.editing_batch_tags {
                         self.editing_batch_tags = false;
                         self.batch_tag_input.clear();
+                        return Task::none();
                     }
-                    return Task::none();
+                    if self.editing_search {
+                        self.editing_search = false;
+                        return Task::none();
+                    }
+                    if self.import.open {
+                        if !self.import.importing {
+                            self.import.open = false;
+                        }
+                        return Task::none();
+                    }
                 }
+
+                // While the Import dialog is open, don't trigger background viewer shortcuts.
                 if self.import.open {
-                    if matches!(key.as_ref(), Key::Named(Named::Escape)) && !self.import.importing {
-                        self.import.open = false;
-                    }
                     return Task::none();
                 }
 
+                // Don't hijack OS/WM combos (Ctrl/Alt/Super + key).
+                if modifiers.control() || modifiers.alt() || modifiers.logo() {
+                    return Task::none();
+                }
+
+                // Match characters case-insensitively so Caps Lock / Shift never breaks shortcuts.
+                let lower_key: Option<String> = match key.as_ref() {
+                    Key::Character(c) => Some(c.to_ascii_lowercase()),
+                    _ => None,
+                };
+                if let Some(ch) = lower_key.as_deref() {
+                    match ch {
+                        "h" => return self.update(Message::ToggleImmersion),
+                        "i" => return self.update(Message::ToggleImport),
+                        "v" => return self.update(Message::ToggleTwoUpCompare),
+                        "/" => {
+                            if !self.files.is_empty() {
+                                return self.update(Message::StartSearch);
+                            }
+                            return Task::none();
+                        }
+                        "a" => {
+                            if self.view_mode == ViewMode::Photo && !self.files.is_empty() {
+                                return self.update(Message::StartTagEditing);
+                            } else if self.view_mode == ViewMode::Grid
+                                && !self.grid_selected.is_empty()
+                            {
+                                return self.update(Message::StartBatchTagging);
+                            }
+                            return Task::none();
+                        }
+                        "," => return self.update(Message::ToggleSettings),
+                        "b" => return self.update(Message::ToggleSidebar),
+                        "j" => {
+                            if !self.show_settings {
+                                return self.update(Message::NextPhoto);
+                            }
+                            return Task::none();
+                        }
+                        "k" => {
+                            if !self.show_settings {
+                                return self.update(Message::PrevPhoto);
+                            }
+                            return Task::none();
+                        }
+                        "g" => {
+                            let next = if self.view_mode == ViewMode::Grid {
+                                ViewMode::Photo
+                            } else {
+                                ViewMode::Grid
+                            };
+                            return self.update(Message::SetViewMode(next));
+                        }
+                        "o" => return self.update(Message::OpenFolderDialog),
+                        "r" => return self.update(Message::ToggleRenderLab),
+                        "t" => return self.update(Message::ToggleFilmstrip),
+                        "c" => return self.update(Message::ToggleCompare),
+                        "w" => return self.update(Message::ToggleSplitWipe),
+                        "z" => return self.update(Message::ToggleLoupe),
+                        "p" => return self.update(Message::SetCullFlag(CullFlag::Pick)),
+                        "x" => return self.update(Message::SetCullFlag(CullFlag::Reject)),
+                        "u" => return self.update(Message::SetCullFlag(CullFlag::Unflagged)),
+                        "f" => {
+                            self.transform = ViewTransform::default();
+                            return Task::none();
+                        }
+                        "0" | ")" => {
+                            if self.view_mode == ViewMode::Grid || modifiers.shift() {
+                                return self.update(Message::SetRating(0));
+                            } else {
+                                self.transform = ViewTransform::default();
+                            }
+                            return Task::none();
+                        }
+                        "1" | "!" => {
+                            if self.view_mode == ViewMode::Grid || modifiers.shift() {
+                                return self.update(Message::SetRating(1));
+                            } else {
+                                self.transform.fit_mode = false;
+                                self.transform.zoom = 1.0;
+                                self.transform.pan = [0.0, 0.0];
+                            }
+                            return Task::none();
+                        }
+                        "2" | "@" => {
+                            if self.view_mode == ViewMode::Grid || modifiers.shift() {
+                                return self.update(Message::SetRating(2));
+                            } else {
+                                self.transform.fit_mode = false;
+                                self.transform.zoom = 2.0;
+                                self.transform.pan = [0.0, 0.0];
+                            }
+                            return Task::none();
+                        }
+                        "3" | "#" => {
+                            if self.view_mode == ViewMode::Grid || modifiers.shift() {
+                                return self.update(Message::SetRating(3));
+                            }
+                            return Task::none();
+                        }
+                        "4" | "$" => {
+                            if self.view_mode == ViewMode::Grid || modifiers.shift() {
+                                return self.update(Message::SetRating(4));
+                            }
+                            return Task::none();
+                        }
+                        "5" | "%" => {
+                            if self.view_mode == ViewMode::Grid || modifiers.shift() {
+                                return self.update(Message::SetRating(5));
+                            }
+                            return Task::none();
+                        }
+                        "=" | "+" => return self.update(Message::ZoomStep(1.25)),
+                        "-" => return self.update(Message::ZoomStep(0.8)),
+                        _ => return Task::none(),
+                    }
+                }
+
                 match key.as_ref() {
-                Key::Named(Named::Tab) | Key::Character("h") => {
-                    return self.update(Message::ToggleImmersion);
-                }
-                Key::Character("i") => {
-                    return self.update(Message::ToggleImport);
-                }
-                Key::Character("a") => {
-                    if self.view_mode == ViewMode::Photo && !self.files.is_empty() {
-                        return self.update(Message::StartTagEditing);
-                    } else if self.view_mode == ViewMode::Grid && !self.grid_selected.is_empty() {
-                        return self.update(Message::StartBatchTagging);
+                    Key::Named(Named::Tab) => {
+                        return self.update(Message::ToggleImmersion);
                     }
-                }
-                Key::Named(Named::Escape) => {
-                    if !self.grid_selected.is_empty() && self.view_mode == ViewMode::Grid {
-                        self.grid_selected.clear();
-                        self.batch_tag_status = None;
-                    } else if self.show_settings {
-                        self.show_settings = false;
-                    } else if self.immersion_mode {
-                        self.immersion_mode = false;
-                    } else if self.settings.loupe_enabled {
-                        self.settings.loupe_enabled = false;
-                    } else if self.settings.split_wipe {
-                        self.settings.split_wipe = false;
-                    } else if self.view_mode == ViewMode::Photo && !self.files.is_empty() {
-                        self.view_mode = ViewMode::Grid;
+                    Key::Named(Named::Escape) => {
+                        if !self.grid_selected.is_empty() && self.view_mode == ViewMode::Grid {
+                            self.grid_selected.clear();
+                            self.batch_tag_status = None;
+                        } else if self.show_settings {
+                            self.show_settings = false;
+                        } else if self.immersion_mode {
+                            self.immersion_mode = false;
+                        } else if self.settings.loupe_enabled {
+                            self.settings.loupe_enabled = false;
+                        } else if self.settings.split_wipe {
+                            self.settings.split_wipe = false;
+                        } else if self.view_mode == ViewMode::Photo && !self.files.is_empty() {
+                            self.view_mode = ViewMode::Grid;
+                        }
                     }
-                }
-                Key::Character(",") => return self.update(Message::ToggleSettings),
-                Key::Character("b") => return self.update(Message::ToggleSidebar),
-                Key::Named(Named::Enter) | Key::Named(Named::Space) => {
-                    if !self.show_settings && self.view_mode == ViewMode::Grid && !self.files.is_empty() {
-                        return self.update(Message::OpenPhotoAt(self.current_index));
+                    Key::Named(Named::Enter) | Key::Named(Named::Space) => {
+                        if !self.show_settings
+                            && self.view_mode == ViewMode::Grid
+                            && !self.files.is_empty()
+                        {
+                            return self.update(Message::OpenPhotoAt(self.current_index));
+                        }
                     }
-                }
-                Key::Named(Named::ArrowRight) | Key::Character("j") => {
-                    if !self.show_settings {
-                        return self.update(Message::NextPhoto);
+                    Key::Named(Named::ArrowRight) => {
+                        if !self.show_settings {
+                            return self.update(Message::NextPhoto);
+                        }
                     }
-                }
-                Key::Named(Named::ArrowLeft) | Key::Character("k") => {
-                    if !self.show_settings {
-                        return self.update(Message::PrevPhoto);
+                    Key::Named(Named::ArrowLeft) => {
+                        if !self.show_settings {
+                            return self.update(Message::PrevPhoto);
+                        }
                     }
-                }
-                Key::Character("g") => {
-                    let next = if self.view_mode == ViewMode::Grid {
-                        ViewMode::Photo
-                    } else {
-                        ViewMode::Grid
-                    };
-                    return self.update(Message::SetViewMode(next));
-                }
-                Key::Character("o") => return self.update(Message::OpenFolderDialog),
-                Key::Character("r") => return self.update(Message::ToggleRenderLab),
-                Key::Character("t") => return self.update(Message::ToggleFilmstrip),
-                Key::Character("c") => return self.update(Message::ToggleCompare),
-                Key::Character("w") => return self.update(Message::ToggleSplitWipe),
-                Key::Character("z") => return self.update(Message::ToggleLoupe),
-                Key::Character("p") => return self.update(Message::SetCullFlag(CullFlag::Pick)),
-                Key::Character("x") => return self.update(Message::SetCullFlag(CullFlag::Reject)),
-                Key::Character("u") => {
-                    return self.update(Message::SetCullFlag(CullFlag::Unflagged));
-                }
-                Key::Character("f") => {
-                    self.transform = ViewTransform::default();
-                }
-                Key::Character("0") | Key::Character(")") => {
-                    if self.view_mode == ViewMode::Grid || modifiers.shift() {
-                        return self.update(Message::SetRating(0));
-                    } else {
-                        self.transform = ViewTransform::default();
-                    }
-                }
-                Key::Character("1") | Key::Character("!") => {
-                    if self.view_mode == ViewMode::Grid || modifiers.shift() {
-                        return self.update(Message::SetRating(1));
-                    } else {
-                        self.transform.fit_mode = false;
-                        self.transform.zoom = 1.0;
-                        self.transform.pan = [0.0, 0.0];
-                    }
-                }
-                Key::Character("2") | Key::Character("@") => {
-                    if self.view_mode == ViewMode::Grid || modifiers.shift() {
-                        return self.update(Message::SetRating(2));
-                    } else {
-                        self.transform.fit_mode = false;
-                        self.transform.zoom = 2.0;
-                        self.transform.pan = [0.0, 0.0];
-                    }
-                }
-                Key::Character("3") | Key::Character("#") => {
-                    if self.view_mode == ViewMode::Grid || modifiers.shift() {
-                        return self.update(Message::SetRating(3));
-                    }
-                }
-                Key::Character("4") | Key::Character("$") => {
-                    if self.view_mode == ViewMode::Grid || modifiers.shift() {
-                        return self.update(Message::SetRating(4));
-                    }
-                }
-                Key::Character("5") | Key::Character("%") => {
-                    if self.view_mode == ViewMode::Grid || modifiers.shift() {
-                        return self.update(Message::SetRating(5));
-                    }
-                }
-                Key::Character("=") | Key::Character("+") => {
-                    return self.update(Message::ZoomStep(1.25));
-                }
-                Key::Character("-") => {
-                    return self.update(Message::ZoomStep(0.8));
-                }
-                _ => {}
+                    _ => {}
                 }
             }
         }
@@ -1631,6 +2023,7 @@ impl OmaphotosApp {
             } else {
                 match self.view_mode {
                     ViewMode::Grid => self.view_grid(),
+                    ViewMode::Compare => self.view_compare_stage(),
                     ViewMode::Photo => {
                         let stage = self.view_photo_stage();
                         if self.show_render_lab {
@@ -1689,13 +2082,36 @@ impl OmaphotosApp {
             .unwrap_or_else(|| self.tree_root.clone());
         let is_fav = self.app_settings.is_favorite(&current_target);
 
-        let pin_btn = self.chrome_button(
-            if is_fav { "★ Favorited" } else { "☆ Favorite" },
-            is_fav,
-            Message::ToggleFavoriteCurrent,
-        );
+        let fav_icon_color = if is_fav { p.accent } else { p.text_muted };
+        let fav_label_color = if is_fav { p.text_secondary } else { p.text_muted };
+        let hover_ghost = Color::from_rgba(1.0, 1.0, 1.0, 0.06);
+        let pin_btn = button(
+            row![
+                text(if is_fav { "★" } else { "☆" })
+                    .size(12)
+                    .color(fav_icon_color),
+                text(if is_fav { "Saved" } else { "Favorite" })
+                    .size(11)
+                    .color(fav_label_color),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .padding(Padding::from([3, 7]))
+        .style(move |_, status| button::Style {
+            background: match status {
+                button::Status::Hovered => Some(Background::Color(hover_ghost)),
+                _ => None,
+            },
+            border: Border {
+                radius: 4.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .on_press(Message::ToggleFavoriteCurrent);
 
-        let mut fav_list = column![].spacing(4);
+        let mut fav_list = column![].spacing(3);
         if self.app_settings.favorites.is_empty() {
             fav_list = fav_list.push(
                 text("No favorites yet — click ☆ Favorite on any folder.")
@@ -1711,8 +2127,10 @@ impl OmaphotosApp {
                     .unwrap_or_else(|| fav.to_string_lossy().to_string());
                 let active = self.folder.as_ref() == Some(fav);
 
-                let fav_btn = self.sidebar_row_button(
-                    &format!("★  {}", name),
+                let fav_btn = self.sidebar_icon_row_button(
+                    "★",
+                    p.accent,
+                    &name,
                     active,
                     Message::NavigateFolder(fav.clone()),
                 );
@@ -1797,13 +2215,98 @@ impl OmaphotosApp {
             for drive in &self.external_drives {
                 let active = self.folder.as_ref() == Some(&drive.path)
                     || self.tree_root.starts_with(&drive.path);
-                drives_list = drives_list.push(self.sidebar_row_button(
-                    &format!("◉  {}", drive.label),
+                let dot_icon = if active { "●" } else { "○" };
+                let dot_color = if active { p.accent } else { p.text_muted };
+                drives_list = drives_list.push(self.sidebar_icon_row_button(
+                    dot_icon,
+                    dot_color,
+                    &drive.label,
                     active,
                     Message::NavigateFolder(drive.path.clone()),
                 ));
             }
         }
+
+        let muted = p.text_muted;
+        let refresh_drives_btn = button(text("↻").size(12).color(muted))
+            .padding(Padding::from([3, 6]))
+            .style(move |_, status| button::Style {
+                background: match status {
+                    button::Status::Hovered => Some(Background::Color(hover_ghost)),
+                    _ => None,
+                },
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .on_press(Message::RefreshDrives);
+
+        let sub_on = self.app_settings.include_subfolders;
+        let track_bg = if sub_on {
+            Color { a: 0.24, ..p.accent }
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+        };
+        let track_border = if sub_on {
+            Color { a: 0.48, ..p.accent }
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+        };
+        let knob_color = if sub_on { p.accent } else { p.text_muted };
+        let knob = container(text(""))
+            .width(Length::Fixed(9.0))
+            .height(Length::Fixed(9.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(knob_color)),
+                border: Border {
+                    radius: 5.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        let switch_track = container(knob)
+            .width(Length::Fixed(26.0))
+            .height(Length::Fixed(15.0))
+            .padding(Padding::from([0, 3]))
+            .align_x(if sub_on {
+                Alignment::End
+            } else {
+                Alignment::Start
+            })
+            .align_y(Alignment::Center)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(track_bg)),
+                border: Border {
+                    color: track_border,
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            });
+        let sub_label_color = if sub_on { p.text_primary } else { p.text_muted };
+        let subfolders_toggle = button(
+            row![
+                text("Subfolders").size(11).color(sub_label_color),
+                switch_track,
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding(Padding::from([3, 5]))
+        .style(move |_, status| button::Style {
+            background: match status {
+                button::Status::Hovered => Some(Background::Color(hover_ghost)),
+                _ => None,
+            },
+            border: Border {
+                radius: 4.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .on_press(Message::ToggleIncludeSubfolders);
 
         let sidebar_content = column![
             row![
@@ -1817,12 +2320,17 @@ impl OmaphotosApp {
             row![
                 text("DRIVES").size(11).color(p.text_muted),
                 space::horizontal(),
-                self.chrome_button("↻", false, Message::RefreshDrives),
+                refresh_drives_btn,
             ]
             .align_y(Alignment::Center),
             drives_list,
             self.divider(),
-            text("FOLDERS").size(11).color(p.text_muted),
+            row![
+                text("FOLDERS").size(11).color(p.text_muted),
+                space::horizontal(),
+                subfolders_toggle,
+            ]
+            .align_y(Alignment::Center),
             up_row,
             folder_list,
             self.divider(),
@@ -1981,7 +2489,7 @@ impl OmaphotosApp {
             row![
                 text("Settings").size(20).color(p.text_primary),
                 space::horizontal(),
-                self.chrome_button("Done (Esc)", true, Message::ToggleSettings),
+                self.primary_button("Done (Esc)", Message::ToggleSettings),
             ]
             .align_y(Alignment::Center),
             self.divider(),
@@ -2140,7 +2648,7 @@ impl OmaphotosApp {
                     text("Pick a connected drive above or choose any source folder. Originals on your SD card are never modified or deleted.")
                         .size(13)
                         .color(p.text_secondary),
-                    self.chrome_button("Choose Source Folder…", true, Message::ImportPickSourceDialog),
+                    self.primary_button("Choose Source Folder…", Message::ImportPickSourceDialog),
                 ]
                 .spacing(12)
                 .align_x(Alignment::Center),
@@ -2484,7 +2992,7 @@ impl OmaphotosApp {
 
         let right_controls: Element<'_, Message> = if !self.show_settings
             && !self.import.open
-            && self.view_mode == ViewMode::Photo
+            && (self.view_mode == ViewMode::Photo || self.view_mode == ViewMode::Compare)
         {
             let zoom_label = if self.transform.fit_mode {
                 "Fit".to_string()
@@ -2499,6 +3007,11 @@ impl OmaphotosApp {
 
             row![
                 self.chrome_button(&zoom_label, !self.transform.fit_mode, zoom_msg),
+                self.chrome_button(
+                    "2-Up (V)",
+                    self.view_mode == ViewMode::Compare,
+                    Message::ToggleTwoUpCompare
+                ),
                 self.chrome_button("Loupe (Z)", self.settings.loupe_enabled, Message::ToggleLoupe),
                 self.chrome_button(
                     "Split (W)",
@@ -2524,10 +3037,13 @@ impl OmaphotosApp {
             .into()
         } else {
             let visible_count = self.filtered_indices().len();
+            let count_label = if self.app_settings.include_subfolders {
+                format!("{} photos (incl. subfolders)", visible_count)
+            } else {
+                format!("{} photos", visible_count)
+            };
             row![
-                text(format!("{} photos", visible_count))
-                    .size(12)
-                    .color(p.text_secondary),
+                text(count_label).size(12).color(p.text_secondary),
                 settings_btn,
             ]
             .spacing(8)
@@ -2584,9 +3100,13 @@ impl OmaphotosApp {
                     .files
                     .iter()
                     .filter(|path| {
-                        self.library
-                            .get(path)
-                            .matches_filter(f, self.camera_filter.as_deref())
+                        self.library.get(path).matches_filter(
+                            f,
+                            self.camera_filter.as_deref(),
+                            self.tag_filter.as_deref(),
+                            &self.search_query,
+                            path,
+                        )
                     })
                     .count();
                 format!("{} ({})", f.label(), count)
@@ -2702,25 +3222,163 @@ impl OmaphotosApp {
             left_controls = left_controls.push(cam_picker);
         }
 
-        if self.grid_filter != GridFilter::All || self.camera_filter.is_some() {
-            left_controls = left_controls.push(self.chrome_button(
-                "Reset",
-                false,
-                Message::ResetGridFilters,
-            ));
+        // Compact Tag dropdown (shown whenever photos in this folder have tags)
+        let folder_tags = self.available_folder_tags();
+        if !folder_tags.is_empty() {
+            let mut tag_options = vec!["All Tags".to_string()];
+            tag_options.extend(folder_tags);
+            let selected_tag = self
+                .tag_filter
+                .clone()
+                .unwrap_or_else(|| "All Tags".to_string());
+
+            let tag_picker = pick_list(tag_options, Some(selected_tag), |chosen| {
+                if chosen == "All Tags" {
+                    Message::SetTagFilter(None)
+                } else {
+                    Message::SetTagFilter(Some(chosen))
+                }
+            })
+            .text_size(12)
+            .padding(Padding::from([5, 10]))
+            .style(move |_, status| pick_list::Style {
+                text_color: text_primary,
+                placeholder_color: text_muted,
+                handle_color: text_muted,
+                background: Background::Color(match status {
+                    pick_list::Status::Hovered | pick_list::Status::Opened { .. } => {
+                        Color { a: 0.9, ..surface_el }
+                    }
+                    _ => surface_el,
+                }),
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+            })
+            .menu_style(move |_| iced::overlay::menu::Style {
+                background: Background::Color(surface_el),
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                text_color: text_primary,
+                selected_text_color: accent_text,
+                selected_background: Background::Color(accent),
+                shadow: iced::Shadow::default(),
+            });
+
+            left_controls = left_controls.push(tag_picker);
+        }
+
+        // Compact Search toggle / input (/)
+        if self.editing_search || !self.search_query.is_empty() {
+            left_controls = left_controls.push(
+                text_input("Search filename, tag, camera…", &self.search_query)
+                    .id(self.search_input_id.clone())
+                    .on_input(Message::SearchQueryChanged)
+                    .on_submit(Message::StopSearch)
+                    .size(12)
+                    .padding(Padding::from([5, 8]))
+                    .width(Length::Fixed(185.0)),
+            );
+        } else {
+            left_controls =
+                left_controls.push(self.chrome_button("Search (/)", false, Message::StartSearch));
+        }
+
+        if self.grid_filter != GridFilter::All
+            || self.camera_filter.is_some()
+            || self.tag_filter.is_some()
+            || !self.search_query.is_empty()
+        {
+            left_controls =
+                left_controls.push(self.chrome_button("Reset", false, Message::ResetGridFilters));
+        }
+
+        // Picks / Rejects workflow actions (only appear when Picks or Rejects exist)
+        let picks_count = self
+            .files
+            .iter()
+            .filter(|path| self.library.get(path).flag == CullFlag::Pick)
+            .count();
+        let rejects_count = self
+            .files
+            .iter()
+            .filter(|path| self.library.get(path).flag == CullFlag::Reject)
+            .count();
+
+        let mut right_grid_controls = row![].spacing(10).align_y(Alignment::Center);
+        if picks_count > 0 || rejects_count > 0 {
+            let mut action_options: Vec<String> = Vec::new();
+            if picks_count > 0 {
+                action_options.push(format!("Export Picks ({})…", picks_count));
+            }
+            if rejects_count > 0 {
+                action_options.push(format!("Trash Rejects ({})…", rejects_count));
+            }
+
+            let actions_menu = pick_list(action_options, None::<String>, |chosen| {
+                if chosen.starts_with("Export Picks") {
+                    Message::ExportPicksDialog
+                } else {
+                    Message::RequestTrashRejects
+                }
+            })
+            .placeholder("Actions")
+            .text_size(12)
+            .padding(Padding::from([5, 10]))
+            .style(move |_, status| pick_list::Style {
+                text_color: text_primary,
+                placeholder_color: text_primary,
+                handle_color: text_muted,
+                background: Background::Color(match status {
+                    pick_list::Status::Hovered | pick_list::Status::Opened { .. } => {
+                        Color { a: 0.9, ..surface_el }
+                    }
+                    _ => surface_el,
+                }),
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+            })
+            .menu_style(move |_| iced::overlay::menu::Style {
+                background: Background::Color(surface_el),
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                text_color: text_primary,
+                selected_text_color: accent_text,
+                selected_background: Background::Color(accent),
+                shadow: iced::Shadow::default(),
+            });
+
+            right_grid_controls = right_grid_controls.push(actions_menu);
         }
 
         // Dedicated, uncrowded Thumbnail Size slider on the right
         let size_control = row![
             text("Size").size(11).color(p.text_muted),
-            slider(110.0..=360.0_f32, self.grid_thumb_size, Message::SetGridThumbSize)
-                .step(5.0_f32)
-                .width(Length::Fixed(130.0)),
+            slider(
+                110.0..=360.0_f32,
+                self.grid_thumb_size,
+                Message::SetGridThumbSize
+            )
+            .step(5.0_f32)
+            .width(Length::Fixed(120.0)),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let filter_row = row![left_controls, space::horizontal(), size_control]
+        right_grid_controls = right_grid_controls.push(size_control);
+
+        let filter_row = row![left_controls, space::horizontal(), right_grid_controls]
             .spacing(12)
             .align_y(Alignment::Center);
 
@@ -2766,18 +3424,74 @@ impl OmaphotosApp {
 
         let grid_body = responsive(move |size| self.build_justified_grid(size.width));
 
-        if !self.grid_selected.is_empty() {
-            let batch_bar = self.view_grid_batch_bar();
-            column![filter_bar, batch_bar, grid_body]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        } else {
-            column![filter_bar, grid_body]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+        let mut grid_col = column![filter_bar]
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        if self.confirm_trash_rejects {
+            let warn_bg = Color::from_rgba(0.88, 0.42, 0.46, 0.16);
+            let warn_border = Color::from_rgba(0.88, 0.42, 0.46, 0.55);
+            let confirm_bar = container(
+                row![
+                    text(format!(
+                        "Move {} rejected photo{} (and any .xmp sidecars) to OS Trash?",
+                        rejects_count,
+                        if rejects_count == 1 { "" } else { "s" }
+                    ))
+                    .size(12)
+                    .color(p.text_primary),
+                    space::horizontal(),
+                    self.chrome_button("Cancel", false, Message::CancelTrashRejects),
+                    self.chrome_button("Move to Trash", true, Message::ConfirmTrashRejects),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(Padding::from([8, 16]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(warn_bg)),
+                border: Border {
+                    color: warn_border,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            });
+            grid_col = grid_col.push(confirm_bar);
         }
+
+        if let Some(notice) = &self.action_notice {
+            let green = Color::from_rgb8(0x6A, 0xCF, 0x88);
+            let notice_bar = container(
+                row![
+                    text("✓").size(12).color(green),
+                    text(notice).size(12).color(p.text_primary),
+                    space::horizontal(),
+                    self.chrome_button("Dismiss", false, Message::ClearActionNotice),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(Padding::from([7, 16]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(surface_el)),
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            });
+            grid_col = grid_col.push(notice_bar);
+        }
+
+        if !self.grid_selected.is_empty() {
+            grid_col = grid_col.push(self.view_grid_batch_bar());
+        }
+
+        grid_col.push(grid_body).into()
     }
 
     fn view_grid_batch_bar(&self) -> Element<'_, Message> {
@@ -2795,6 +3509,11 @@ impl OmaphotosApp {
             self.chrome_button("Select All", false, Message::GridSelectAllVisible),
             self.chrome_button("Pick", false, Message::BatchSetCullFlag(CullFlag::Pick)),
             self.chrome_button("Reject", false, Message::BatchSetCullFlag(CullFlag::Reject)),
+            if count >= 2 {
+                self.chrome_button("Compare 2-Up (V)", false, Message::ToggleTwoUpCompare)
+            } else {
+                text("").into()
+            },
             if self.editing_batch_tags {
                 self.chrome_button("Done Tagging (Esc)", true, Message::StopBatchTagging)
             } else {
@@ -2827,7 +3546,7 @@ impl OmaphotosApp {
                 .size(12)
                 .padding(Padding::from([6, 10]))
                 .width(Length::Fill),
-                self.chrome_button("Apply Tags", true, Message::ApplyBatchTags),
+                self.primary_button("Apply Tags", Message::ApplyBatchTags),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -3158,11 +3877,13 @@ impl OmaphotosApp {
         }
 
         let canvas_widget = shader(PhotoCanvasProgram {
+            slot: 0,
             photo: self.active_photo.clone(),
             settings: self.settings,
             transform: self.transform,
             bg_color: p.canvas_bg,
             accent_color: p.accent,
+            scale_factor_bits: Arc::clone(&self.scale_factor_bits),
         })
         .width(Length::Fill)
         .height(Length::Fill);
@@ -3243,6 +3964,148 @@ impl OmaphotosApp {
         canvas_el
     }
 
+    fn view_compare_stage(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+        let left_pane = self.view_compare_pane(0, self.current_index, &self.active_photo, false);
+        let right_pane =
+            self.view_compare_pane(1, self.compare_right_index, &self.compare_right_photo, true);
+
+        let border = p.border;
+        let divider = container(text(""))
+            .width(Length::Fixed(2.0))
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(border)),
+                ..Default::default()
+            });
+
+        row![left_pane, divider, right_pane]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_compare_pane(
+        &self,
+        slot: usize,
+        idx: usize,
+        photo: &Option<Arc<DecodedPhoto>>,
+        show_step_controls: bool,
+    ) -> Element<'_, Message> {
+        let p = &self.palette;
+        let path = self.files.get(idx);
+        let fname = path
+            .and_then(|fp| fp.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("Photo")
+            .to_string();
+        let meta = path.map(|fp| self.library.get(fp)).unwrap_or_default();
+
+        let side_label = if slot == 0 { "LEFT" } else { "RIGHT" };
+        let mut header_row = row![
+            text(side_label).size(10).color(p.text_muted),
+            text(fname).size(12).color(p.text_primary),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if let Some(ph) = photo {
+            let mut specs = Vec::new();
+            if let Some(fl) = &ph.exif.focal_length {
+                specs.push(fl.clone());
+            }
+            if let Some(ap) = &ph.exif.aperture {
+                specs.push(ap.clone());
+            }
+            if let Some(sh) = &ph.exif.shutter {
+                specs.push(sh.clone());
+            }
+            if let Some(iso) = &ph.exif.iso {
+                specs.push(iso.clone());
+            }
+            if !specs.is_empty() {
+                header_row = header_row.push(
+                    text(specs.join(" · "))
+                        .size(11)
+                        .font(iced::Font::MONOSPACE)
+                        .color(p.text_secondary),
+                );
+            }
+        }
+
+        header_row = header_row.push(space::horizontal());
+
+        if show_step_controls {
+            header_row = header_row
+                .push(self.chrome_button("←", false, Message::CompareStepRight(-1)))
+                .push(self.chrome_button("→", false, Message::CompareStepRight(1)));
+        }
+
+        header_row = header_row
+            .push(self.chrome_button(
+                "Pick",
+                meta.flag == CullFlag::Pick,
+                Message::SetCullFlagAt(
+                    idx,
+                    if meta.flag == CullFlag::Pick {
+                        CullFlag::Unflagged
+                    } else {
+                        CullFlag::Pick
+                    },
+                ),
+            ))
+            .push(self.chrome_button(
+                "Reject",
+                meta.flag == CullFlag::Reject,
+                Message::SetCullFlagAt(
+                    idx,
+                    if meta.flag == CullFlag::Reject {
+                        CullFlag::Unflagged
+                    } else {
+                        CullFlag::Reject
+                    },
+                ),
+            ));
+
+        let surface = p.surface;
+        let border = p.border;
+        let header = container(header_row)
+            .width(Length::Fill)
+            .padding(Padding::from([6, 12]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(surface)),
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            });
+
+        // Both panes share `self.transform` so zoom & pan stay synchronized in lockstep!
+        let mut compare_settings = self.settings;
+        compare_settings.split_wipe = false;
+
+        let canvas_widget = shader(PhotoCanvasProgram {
+            slot,
+            photo: photo.clone(),
+            settings: compare_settings,
+            transform: self.transform,
+            bg_color: p.canvas_bg,
+            accent_color: p.accent,
+            scale_factor_bits: Arc::clone(&self.scale_factor_bits),
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let canvas_el: Element<'_, Message> = Element::from(canvas_widget).map(Message::Canvas);
+
+        column![header, canvas_el]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
     fn view_render_lab(&self) -> Element<'_, Message> {
         let p = &self.palette;
 
@@ -3306,7 +4169,32 @@ impl OmaphotosApp {
         let mut stars_row = row![].spacing(4);
         for s in 1..=5u8 {
             let active = cur_meta.rating >= s;
-            stars_row = stars_row.push(self.chrome_button("★", active, Message::SetRating(s)));
+            let star_fg = if active { p.accent } else { p.text_muted };
+            let star_bg = if active {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+            } else {
+                p.surface_elevated
+            };
+            let star_hover = Color::from_rgba(1.0, 1.0, 1.0, 0.13);
+            let border = p.border;
+            stars_row = stars_row.push(
+                button(text("★").size(13).color(star_fg))
+                    .padding(Padding::from([4, 9]))
+                    .style(move |_, status| button::Style {
+                        background: Some(Background::Color(match status {
+                            button::Status::Hovered => star_hover,
+                            _ => star_bg,
+                        })),
+                        text_color: star_fg,
+                        border: Border {
+                            color: border,
+                            width: 1.0,
+                            radius: 5.0.into(),
+                        },
+                        ..Default::default()
+                    })
+                    .on_press(Message::SetRating(s)),
+            );
         }
 
         let mut filter_buttons = column![].spacing(6);
@@ -3589,7 +4477,7 @@ impl OmaphotosApp {
                     .size(12)
                     .padding(Padding::from([6, 8]))
                     .width(Length::Fill),
-                self.chrome_button("Add", true, Message::CommitTagInput),
+                self.primary_button("Add", Message::CommitTagInput),
             ]
             .spacing(6)
             .align_y(Alignment::Center);
@@ -3748,32 +4636,87 @@ impl OmaphotosApp {
         on_press: Message,
     ) -> Element<'a, Message> {
         let bg = if active {
-            self.palette.accent
+            Color::from_rgba(1.0, 1.0, 1.0, 0.09)
         } else {
             Color::TRANSPARENT
         };
         let fg = if active {
-            self.palette.accent_text
-        } else {
             self.palette.text_primary
+        } else {
+            self.palette.text_secondary
         };
         let hover_bg = if active {
-            self.palette.accent
+            Color::from_rgba(1.0, 1.0, 1.0, 0.12)
         } else {
-            self.palette.surface_elevated
+            Color::from_rgba(1.0, 1.0, 1.0, 0.05)
         };
+        let hover_fg = self.palette.text_primary;
 
         button(text(label.to_string()).size(12).color(fg))
             .width(Length::Fill)
             .padding(Padding::from([6, 9]))
             .style(move |_, status| {
-                let cur_bg = match status {
-                    button::Status::Hovered => hover_bg,
-                    _ => bg,
+                let (cur_bg, cur_fg) = match status {
+                    button::Status::Hovered => (hover_bg, hover_fg),
+                    _ => (bg, fg),
                 };
                 button::Style {
                     background: Some(Background::Color(cur_bg)),
-                    text_color: fg,
+                    text_color: cur_fg,
+                    border: Border {
+                        radius: 5.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            })
+            .on_press(on_press)
+            .into()
+    }
+
+    fn sidebar_icon_row_button<'a>(
+        &self,
+        icon: &str,
+        icon_color: Color,
+        label: &str,
+        active: bool,
+        on_press: Message,
+    ) -> Element<'a, Message> {
+        let bg = if active {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.09)
+        } else {
+            Color::TRANSPARENT
+        };
+        let fg = if active {
+            self.palette.text_primary
+        } else {
+            self.palette.text_secondary
+        };
+        let hover_bg = if active {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.05)
+        };
+        let hover_fg = self.palette.text_primary;
+
+        let content = row![
+            text(icon.to_string()).size(11).color(icon_color),
+            text(label.to_string()).size(12).color(fg),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        button(content)
+            .width(Length::Fill)
+            .padding(Padding::from([6, 9]))
+            .style(move |_, status| {
+                let (cur_bg, cur_fg) = match status {
+                    button::Status::Hovered => (hover_bg, hover_fg),
+                    _ => (bg, fg),
+                };
+                button::Style {
+                    background: Some(Background::Color(cur_bg)),
+                    text_color: cur_fg,
                     border: Border {
                         radius: 5.0.into(),
                         ..Default::default()
@@ -3792,22 +4735,59 @@ impl OmaphotosApp {
         on_press: Message,
     ) -> Element<'a, Message> {
         let bg = if active {
-            self.palette.accent
+            Color::from_rgba(1.0, 1.0, 1.0, 0.11)
         } else {
-            self.palette.surface_elevated
+            Color::from_rgba(1.0, 1.0, 1.0, 0.025)
+        };
+        let hover_bg = if active {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.15)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.07)
         };
         let fg = if active {
-            self.palette.accent_text
-        } else {
             self.palette.text_primary
+        } else {
+            self.palette.text_secondary
         };
-        let border = self.palette.border;
+        let hover_fg = self.palette.text_primary;
+        let border = if active {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+        } else {
+            self.palette.border
+        };
 
         button(text(label.to_string()).size(12).color(fg))
             .padding(Padding::from([5, 10]))
             .style(move |_, status| {
+                let (cur_bg, cur_fg) = match status {
+                    button::Status::Hovered => (hover_bg, hover_fg),
+                    _ => (bg, fg),
+                };
+                button::Style {
+                    background: Some(Background::Color(cur_bg)),
+                    text_color: cur_fg,
+                    border: Border {
+                        color: border,
+                        width: 1.0,
+                        radius: 5.0.into(),
+                    },
+                    ..Default::default()
+                }
+            })
+            .on_press(on_press)
+            .into()
+    }
+
+    fn primary_button<'a>(&self, label: &str, on_press: Message) -> Element<'a, Message> {
+        let bg = self.palette.accent;
+        let fg = self.palette.accent_text;
+        let border = Color { a: 0.35, ..bg };
+
+        button(text(label.to_string()).size(12).color(fg))
+            .padding(Padding::from([5, 11]))
+            .style(move |_, status| {
                 let cur_bg = match status {
-                    button::Status::Hovered => Color { a: 0.88, ..bg },
+                    button::Status::Hovered => Color { a: 0.90, ..bg },
                     _ => bg,
                 };
                 button::Style {
@@ -3832,28 +4812,38 @@ impl OmaphotosApp {
         on_press: Message,
     ) -> Element<'a, Message> {
         let bg = if active {
-            self.palette.accent
+            Color::from_rgba(1.0, 1.0, 1.0, 0.11)
         } else {
             self.palette.surface_elevated
         };
-        let fg = if active {
-            self.palette.accent_text
+        let hover_bg = if active {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.15)
         } else {
-            self.palette.text_primary
+            Color::from_rgba(1.0, 1.0, 1.0, 0.07)
         };
-        let border = self.palette.border;
+        let fg = if active {
+            self.palette.text_primary
+        } else {
+            self.palette.text_secondary
+        };
+        let hover_fg = self.palette.text_primary;
+        let border = if active {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+        } else {
+            self.palette.border
+        };
 
         button(text(label.to_string()).size(12).color(fg))
             .width(Length::Fill)
             .padding(Padding::from([7, 12]))
             .style(move |_, status| {
-                let cur_bg = match status {
-                    button::Status::Hovered => Color { a: 0.9, ..bg },
-                    _ => bg,
+                let (cur_bg, cur_fg) = match status {
+                    button::Status::Hovered => (hover_bg, hover_fg),
+                    _ => (bg, fg),
                 };
                 button::Style {
                     background: Some(Background::Color(cur_bg)),
-                    text_color: fg,
+                    text_color: cur_fg,
                     border: Border {
                         color: border,
                         width: 1.0,
