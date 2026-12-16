@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::decoder::is_supported_image;
+use crate::decoder::{find_paired_raw, is_supported_image};
 
 #[derive(Debug, Clone)]
 pub struct ImportCandidate {
@@ -101,7 +101,11 @@ pub fn refresh_duplicate_flags(
 
 /// Copy selected photos safely into `dest_dir`, creating `dest_dir` if needed.
 /// Never modifies or deletes originals on the source camera / SD card.
-pub fn execute_import(sources: Vec<PathBuf>, dest_dir: PathBuf) -> Result<ImportSummary, String> {
+pub fn execute_import(
+    sources: Vec<PathBuf>,
+    dest_dir: PathBuf,
+    include_raw: bool,
+) -> Result<ImportSummary, String> {
     fs::create_dir_all(&dest_dir)
         .map_err(|e| format!("Could not create destination folder {}: {}", dest_dir.display(), e))?;
 
@@ -123,6 +127,14 @@ pub fn execute_import(sources: Vec<PathBuf>, dest_dir: PathBuf) -> Result<Import
                 if src_xmp.is_file() {
                     let dst_xmp = target.with_extension("xmp");
                     let _ = fs::copy(&src_xmp, &dst_xmp);
+                }
+                if include_raw {
+                    if let Some(src_raw) = find_paired_raw(&src) {
+                        if let Some(raw_ext) = src_raw.extension() {
+                            let dst_raw = target.with_extension(raw_ext);
+                            let _ = fs::copy(&src_raw, &dst_raw);
+                        }
+                    }
                 }
             }
             Err(_) => {

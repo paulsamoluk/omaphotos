@@ -19,6 +19,14 @@ struct Uniforms {
     orientation: u32,         // EXIF orientation (1..=8), applied zero-copy on GPU
     bg_color: vec4<f32>,      // Darkroom canvas background color (in sRGB)
     accent_color: vec4<f32>,  // Accent color for split divider / loupe ring (in sRGB)
+    focus_peaking: u32,       // 1 = Real-time sensor-level Focus Peaking overlay
+    clipping_overlay: u32,    // 1 = Highlight (red) / Shadow (blue) clipping overlay
+    show_crop_guides: u32,    // 1 = Show crop dim + rule-of-thirds overlay (in Edit tab)
+    _pad1: u32,
+    edit_tone: vec4<f32>,     // (exposure, contrast, highlights, shadows)
+    edit_color: vec4<f32>,    // (temperature, tint, saturation, vignette)
+    edit_curve: vec4<f32>,    // (curve_shadows, curve_midtones, curve_highlights, straighten_rad)
+    edit_crop: vec4<f32>,     // (crop_x, crop_y, crop_w, crop_h) normalized 0..1
 };
 
 @group(0) @binding(0)
@@ -265,6 +273,28 @@ fn sample_upscale_2d(img_pos: vec2<f32>, mode: u32, use_linear: bool) -> vec3<f3
     return sample_bilinear_src(img_pos, use_linear);
 }
 
+/// Smooth footprint-aware 4x4 supersampled downscaler used when fine horizon straightening
+/// is active while zoomed out (zoom < 1.0), preventing aliasing / oversharpening.
+fn sample_rotated_downscale(img_pos: vec2<f32>, use_linear: bool) -> vec3<f32> {
+    let step_px = 1.0 / max(u.zoom, 0.04);
+    var acc = vec3<f32>(0.0);
+    var w_sum = 0.0;
+
+    // 4x4 stratified taps spanning the physical pixel footprint [-0.55 .. +0.55]
+    let offs = array<f32, 4>(-0.42, -0.14, 0.14, 0.42);
+    let wts = array<f32, 4>(0.65, 1.0, 1.0, 0.65);
+
+    for (var iy = 0; iy < 4; iy = iy + 1) {
+        for (var ix = 0; ix < 4; ix = ix + 1) {
+            let p = straighten_pos(img_pos + vec2<f32>(offs[ix] * step_px, offs[iy] * step_px));
+            let w = wts[ix] * wts[iy];
+            acc += sample_bilinear_src(p, use_linear) * w;
+            w_sum += w;
+        }
+    }
+    return acc / max(w_sum, 1e-5);
+}
+
 fn apply_cas(center: vec3<f32>, img_pos: vec2<f32>, use_linear: bool, amount: f32) -> vec3<f32> {
     let step = 1.0 / max(u.zoom, 0.01);
     let n = sample_bilinear_src(img_pos + vec2<f32>(0.0, -step), use_linear);
@@ -302,6 +332,148 @@ fn encode_output(color: vec3<f32>, is_currently_linear: bool) -> vec4<f32> {
     return vec4<f32>(out_rgb, 1.0);
 }
 
+fn luma_srgb(rgb: vec3<f32>) -> f32 {
+    return dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn apply_inspection_overlays(color_in: vec3<f32>, is_linear: bool, img_pos: vec2<f32>) -> vec3<f32> {
+    if (u.focus_peaking == 0u && u.clipping_overlay == 0u) {
+        return color_in;
+    }
+
+    var srgb = select(color_in, linear_to_srgb(color_in), is_linear);
+
+    // 1. Sensor-resolution Focus Peaking (emerald-cyan edge highlight)
+    if (u.focus_peaking != 0u) {
+        let base = vec2<i32>(floor(img_pos));
+        let lc = luma_srgb(fetch_src_texel(base, false));
+        let ln = luma_srgb(fetch_src_texel(base + vec2<i32>(0, -1), false));
+        let ls = luma_srgb(fetch_src_texel(base + vec2<i32>(0,  1), false));
+        let lw = luma_srgb(fetch_src_texel(base + vec2<i32>(-1, 0), false));
+        let le = luma_srgb(fetch_src_texel(base + vec2<i32>( 1, 0), false));
+
+        // High-frequency Laplacian + max local contrast on native camera pixels
+        let lap = abs(4.0 * lc - (ln + ls + lw + le));
+        let grad = max(max(abs(lc - ln), abs(lc - ls)), max(abs(lc - lw), abs(lc - le)));
+        let sharpness = max(lap * 0.55, grad);
+        let mask = smoothstep(0.11, 0.24, sharpness);
+        if (mask > 0.01) {
+            let peak_col = vec3<f32>(0.10, 0.95, 0.72);
+            srgb = mix(srgb, peak_col, mask * 0.78);
+        }
+    }
+
+    // 2. Highlight / Shadow Clipping ("Blinkies")
+    if (u.clipping_overlay != 0u) {
+        let max_ch = max(srgb.r, max(srgb.g, srgb.b));
+        let min_ch = min(srgb.r, min(srgb.g, srgb.b));
+        if (max_ch >= 0.992) {
+            // Blown highlights -> crisp red warning
+            srgb = mix(srgb, vec3<f32>(0.96, 0.20, 0.22), 0.85);
+        } else if (max_ch <= 0.012 && min_ch <= 0.008) {
+            // Crushed shadows -> crisp cobalt blue warning
+            srgb = mix(srgb, vec3<f32>(0.18, 0.48, 0.98), 0.82);
+        }
+    }
+
+    return select(srgb, srgb_to_linear(srgb), is_linear);
+}
+
+fn apply_curve_ch(v_in: f32, cs: f32, cm: f32, ch: f32) -> f32 {
+    let v = clamp(v_in, 0.0, 1.0);
+    let w_s = sin(clamp(v * 2.0, 0.0, 1.0) * PI);
+    let w_m = sin(v * PI);
+    let w_h = sin(clamp((v - 0.5) * 2.0, 0.0, 1.0) * PI);
+    return clamp(v + cs * 0.35 * w_s + cm * 0.35 * w_m + ch * 0.35 * w_h, 0.0, 1.0);
+}
+
+fn apply_photo_edits(color_in: vec3<f32>, is_linear: bool, uv: vec2<f32>) -> vec3<f32> {
+    let exp_ev = u.edit_tone.x;
+    let contrast = u.edit_tone.y;
+    let highlights = u.edit_tone.z;
+    let shadows = u.edit_tone.w;
+    let temp = u.edit_color.x;
+    let tint = u.edit_color.y;
+    let sat = u.edit_color.z;
+    let vig = u.edit_color.w;
+    let cs = u.edit_curve.x;
+    let cm = u.edit_curve.y;
+    let ch = u.edit_curve.z;
+
+    let has_any = abs(exp_ev) > 0.001 || abs(contrast) > 0.001 || abs(highlights) > 0.001
+        || abs(shadows) > 0.001 || abs(temp) > 0.001 || abs(tint) > 0.001
+        || abs(sat) > 0.001 || abs(vig) > 0.001
+        || abs(cs) > 0.001 || abs(cm) > 0.001 || abs(ch) > 0.001;
+    if (!has_any) {
+        return color_in;
+    }
+
+    // 1. Exposure & White Balance in linear light
+    var lin = select(srgb_to_linear(color_in), color_in, is_linear);
+    if (abs(exp_ev) > 0.001) {
+        lin = lin * exp2(exp_ev);
+    }
+    if (abs(temp) > 0.001 || abs(tint) > 0.001) {
+        let wb = vec3<f32>(
+            1.0 + temp * 0.22 + tint * 0.06,
+            1.0 - tint * 0.14,
+            1.0 - temp * 0.22 + tint * 0.06,
+        );
+        lin = lin * max(wb, vec3<f32>(0.2));
+    }
+
+    // 2. Perceptual tone, curve, saturation & vignette in sRGB
+    var srgb = linear_to_srgb(max(lin, vec3<f32>(0.0)));
+
+    if (abs(highlights) > 0.001 || abs(shadows) > 0.001) {
+        let luma = luma_srgb(srgb);
+        let hi_mask = smoothstep(0.45, 0.98, luma);
+        let sh_mask = 1.0 - smoothstep(0.02, 0.55, luma);
+        srgb = clamp(srgb + vec3<f32>(hi_mask * highlights * 0.35 + sh_mask * shadows * 0.35), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    if (abs(contrast) > 0.001) {
+        srgb = clamp((srgb - vec3<f32>(0.5)) * (1.0 + contrast * 0.65) + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    if (abs(cs) > 0.001 || abs(cm) > 0.001 || abs(ch) > 0.001) {
+        srgb = vec3<f32>(
+            apply_curve_ch(srgb.r, cs, cm, ch),
+            apply_curve_ch(srgb.g, cs, cm, ch),
+            apply_curve_ch(srgb.b, cs, cm, ch),
+        );
+    }
+
+    if (abs(sat) > 0.001) {
+        let l = luma_srgb(srgb);
+        srgb = clamp(mix(vec3<f32>(l), srgb, 1.0 + sat), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    if (abs(vig) > 0.001) {
+        let crop_uv = (uv - u.edit_crop.xy) / max(u.edit_crop.zw, vec2<f32>(0.001));
+        let dist = length((crop_uv - vec2<f32>(0.5)) * 1.41421356);
+        let vmask = smoothstep(0.35, 1.15, dist);
+        srgb = clamp(srgb * clamp(1.0 + vig * 0.65 * vmask, 0.12, 1.65), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    return select(srgb, srgb_to_linear(srgb), is_linear);
+}
+
+fn straighten_pos(pos: vec2<f32>) -> vec2<f32> {
+    let angle = u.edit_curve.w;
+    if (abs(angle) < 0.0005) {
+        return pos;
+    }
+    let c = cos(angle);
+    let s = sin(angle);
+    let ar = u.image_size.x / max(u.image_size.y, 1.0);
+    let scale = max(abs(c) + abs(s) * ar, abs(c) + abs(s) / max(ar, 0.01));
+    let center = u.image_size * 0.5;
+    let rel = (pos - center) / scale;
+    let rot = vec2<f32>(rel.x * c + rel.y * s, -rel.x * s + rel.y * c);
+    return clamp(rot + center, vec2<f32>(0.0), u.image_size - vec2<f32>(0.001));
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if (u.image_size.x <= 0.0 || u.image_size.y <= 0.0) {
@@ -317,19 +489,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let r = u.loupe_radius;
 
         if (dist <= r + 3.0) {
-            // Crisp ring border around loupe
             if (dist >= r - 2.0) {
                 let border_alpha = 1.0 - smoothstep(r, r + 2.5, dist);
                 let ring = mix(u.bg_color.rgb, u.accent_color.rgb, border_alpha);
                 return encode_output(ring, false);
             }
 
-            // Inside loupe: exact 1:1 physical pixel crop centered at cursor's image position
             let cursor_img = (u.cursor_phys - u.viewport_size * 0.5 - u.pan) / u.zoom + u.image_size * 0.5;
             let loupe_img = cursor_img + delta;
             if (loupe_img.x >= 0.0 && loupe_img.y >= 0.0 && loupe_img.x < u.image_size.x && loupe_img.y < u.image_size.y) {
-                let exact_coord = vec2<i32>(floor(loupe_img));
-                let rgb = fetch_src_texel(exact_coord, false);
+                let sample_pos = straighten_pos(loupe_img);
+                let exact_coord = vec2<i32>(floor(sample_pos));
+                var rgb = fetch_src_texel(exact_coord, false);
+                rgb = apply_photo_edits(rgb, false, loupe_img / u.image_size);
+                rgb = apply_inspection_overlays(rgb, false, sample_pos);
                 return encode_output(rgb, false);
             } else {
                 return encode_output(u.bg_color.rgb, false);
@@ -351,23 +524,78 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return encode_output(u.bg_color.rgb, false);
     }
 
+    let img_uv = img_pos / u.image_size;
+    let cx0 = u.edit_crop.x;
+    let cy0 = u.edit_crop.y;
+    let cx1 = u.edit_crop.x + u.edit_crop.z;
+    let cy1 = u.edit_crop.y + u.edit_crop.w;
+    let has_crop = cx0 > 0.002 || cy0 > 0.002 || cx1 < 0.998 || cy1 < 0.998;
+    let inside_crop = img_uv.x >= cx0 && img_uv.x <= cx1 && img_uv.y >= cy0 && img_uv.y <= cy1;
+
+    // Outside the Edit tab, cleanly hide cropped-out regions so you see the finished composition
+    if (has_crop && u.show_crop_guides == 0u && !inside_crop) {
+        return encode_output(u.bg_color.rgb, false);
+    }
+
     let right_of_split = (u.split_enabled != 0u) && (in.uv.x > u.split_x);
     let is_baseline = (u.compare_baseline != 0u) || right_of_split;
     let mode = select(u.filter_mode, 0u, is_baseline);
     let use_linear = (!is_baseline) && (u.linear_light != 0u);
     let sharpen_amt = select(u.sharpen, 0.0, is_baseline);
 
+    let sample_pos = select(straighten_pos(img_pos), img_pos, is_baseline);
+
     var color: vec3<f32>;
     if (is_baseline || mode == 0u) {
-        color = sample_bilinear_src(img_pos, use_linear);
+        color = sample_bilinear_src(sample_pos, use_linear);
     } else if (u.use_two_pass != 0u) {
-        color = sample_two_pass_vertical(img_pos, mode);
+        color = sample_two_pass_vertical(sample_pos, mode);
+    } else if (u.zoom < 0.995) {
+        color = sample_rotated_downscale(img_pos, use_linear);
     } else {
-        color = sample_upscale_2d(img_pos, mode, use_linear);
+        color = sample_upscale_2d(sample_pos, mode, use_linear);
     }
 
     if (sharpen_amt > 0.001) {
-        color = apply_cas(color, img_pos, use_linear, sharpen_amt);
+        color = apply_cas(color, sample_pos, use_linear, sharpen_amt);
+    }
+
+    if (!is_baseline) {
+        color = apply_photo_edits(color, use_linear, img_uv);
+    }
+
+    color = apply_inspection_overlays(color, use_linear, sample_pos);
+
+    // Edit-mode crop dim + crisp border + subtle rule-of-thirds grid
+    if (u.show_crop_guides != 0u && (has_crop || abs(u.edit_curve.w) > 0.0005)) {
+        var srgb = select(color, linear_to_srgb(color), use_linear);
+        if (!inside_crop) {
+            srgb = srgb * 0.28;
+        } else {
+            let px_uv = vec2<f32>(1.0 / (u.image_size.x * u.zoom), 1.0 / (u.image_size.y * u.zoom));
+            let near_border = abs(img_uv.x - cx0) <= px_uv.x * 1.5
+                || abs(img_uv.x - cx1) <= px_uv.x * 1.5
+                || abs(img_uv.y - cy0) <= px_uv.y * 1.5
+                || abs(img_uv.y - cy1) <= px_uv.y * 1.5;
+            if (near_border) {
+                srgb = mix(srgb, u.accent_color.rgb, 0.9);
+            } else {
+                let cw = max(u.edit_crop.z, 0.001);
+                let ch = max(u.edit_crop.w, 0.001);
+                let t1x = cx0 + cw / 3.0;
+                let t2x = cx0 + cw * 2.0 / 3.0;
+                let t1y = cy0 + ch / 3.0;
+                let t2y = cy0 + ch * 2.0 / 3.0;
+                let on_third = abs(img_uv.x - t1x) <= px_uv.x * 0.85
+                    || abs(img_uv.x - t2x) <= px_uv.x * 0.85
+                    || abs(img_uv.y - t1y) <= px_uv.y * 0.85
+                    || abs(img_uv.y - t2y) <= px_uv.y * 0.85;
+                if (on_third) {
+                    srgb = mix(srgb, vec3<f32>(1.0, 1.0, 1.0), 0.28);
+                }
+            }
+        }
+        return encode_output(srgb, false);
     }
 
     return encode_output(color, use_linear);

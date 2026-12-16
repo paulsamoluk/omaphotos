@@ -16,19 +16,20 @@ Most desktop image viewers downscale high-resolution camera JPEGs using quick sR
 - **CAS Micro-Sharpening:** Subtle Contrast-Adaptive Sharpening in physical viewport space for fine detail without edge halos.
 - **Zero-Copy GPU EXIF Orientation & Parallel ICC:** SIMD JPEG decoding (`zune-jpeg`), multi-threaded embedded ICC color management (`qcms`), and 0 ms GPU-side EXIF rotation.
 
-### Photographer's Inspection Tools
+### Photographer's Inspection & Non-Destructive Edit Tools
 - **2-Up Side-by-Side Compare (`V`):** Compare two photos side-by-side with synchronized zoom & pan to pick the sharper shot.
-- **1:1 Physical-Pixel Loupe (`Z`):** Circular sensor-pixel magnifier under the cursor to check critical focus without leaving Fit view.
-- **Draggable Split-Screen A/B Wipe (`W`) & Baseline Compare (`C`):** Compare the 2-pass linear-light pipeline side-by-side against a standard bilinear sRGB viewer.
+- **GPU Focus Peaking (`E`) & Highlight/Shadow Clipping (`L`):** Real-time sensor-resolution sharpness peaking and blown-highlight / crushed-shadow "blinkies" across Photo View, 2-Up Compare, and 1:1 Loupe.
+- **1:1 Physical-Pixel Loupe (`Z`), Split-Screen A/B Wipe (`W`) & Baseline Compare (`C`):** Inspect sensor pixels and A/B compare your edits or rendering pipeline against the untouched original.
+- **Non-Destructive Edit Studio (`Edit` tab):** Real-time 120fps GPU adjustments — 90° Rotate (`[` / `]`), Crop & Aspect Presets (`3:2`, `4:5`, `16:9`, `1:1`), Straighten with rule-of-thirds guides, Exposure, Contrast, Highlights, Shadows, Temperature, Tint, Saturation, directly draggable 3-point Tone Curve, Vignette, Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z`), and Copy/Paste Edits (`Ctrl+Shift+C` / `Ctrl+Shift+V`) including Grid batch sync. Double-click any slider or curve to reset.
 - **Focus / Immersion Mode (`Tab` / `H`):** Hides all chrome for an edge-to-edge darkroom view.
-- **Live RGB + Luminance Histogram & Exposure Card:** Displays camera, lens, focal length (with 35mm equivalent), aperture (`ƒ/`), shutter, ISO, exposure bias, white balance, and metering.
+- **Live RGB + Luminance Histogram & Exposure Card:** Displays camera, lens, focal length (with 35mm equivalent), aperture (`ƒ/`), shutter, ISO, exposure bias, white balance, metering, and paired RAW badges (`+RAF`, `+NEF`, `+DNG`, etc.).
 
-### Gallery, Culling, Tagging & SD Card Import
-- **Full-Width Justified Grid View (`G`):** Respects every photo's true aspect ratio with a live thumbnail size slider, compact Filter / Camera / Tag dropdowns, instant Search (`/`), unbounded streaming disk-cached thumbnails, and `Shift+Click` / `Ctrl+Click` multi-selection.
-- **Fast Culling, Export & Safe Trash (`P` / `X` / `U`, `1–5`, `A`):** Pick/Reject flags, star ratings, single-photo and batch mass tagging with comma-separated entry and duplicate-preventing canonical suggestions (`clouds` / `Clouds` / `Cloud` collapse to one tag), plus a compact **Actions** menu to **Export Picks** or move **Rejects to OS Trash**.
-- **Optional Standard `.xmp` Sidecars:** Opt-in via **Settings (`,`)** to read and write standard `xmp:Rating`, `digiKam:PickLabel`, and `dc:subject` sidecars compatible with Lightroom, Darktable, and DigiKam. Originals are never modified.
-- **Camera / SD Card Import (`I`):** Recursively scans connected SD cards and external drives (`DCIM/...`), visually reviews thumbnails with `Shift+Click` / `Ctrl+Click` selection, skips duplicates, creates optional subfolders, and safely copies photos (and `.xmp` sidecars) without touching originals.
-- **Expandable Folder Tree, Subfolders & Favorites (`B`):** Left sidebar with pinned Favorites, hot-plug External Drives discovery, inline expandable folder tree, one-click **Subfolders** recursive toggle, and automatic last-folder restore on launch.
+### Cross-Folder Library, Culling, Smart Export & SD Card Import
+- **Cross-Folder `LIBRARY` & Timeline (`B`):** Browse **All Photos**, **All Picks**, **Rated ★**, expandable **Tags**, and **Timeline (Year/Month)** across every indexed folder, plus Favorites, External Drives, expandable folder tree, and one-click **Subfolders** toggle.
+- **Full-Width Justified Grid View (`G`):** Respects true aspect ratios with a thumbnail size slider, **Date Group Headers**, Sort (`Date`, `Filename`, `Rating`, `Camera`), Filter (`All`, `Picks`, `Rated`, `Edited`, `Unflagged`, `Rejected`), Camera & Tag dropdowns, instant Search (`/`), flag/edited vector badges, unbounded streaming disk-cached thumbnails, and `Shift+Click` / `Ctrl+Click` multi-selection.
+- **Smart Export & Safe Trash:** Export Picks or the current photo as **Original / Full-Res**, **Web / Share (2048px)**, or **Mobile / Social (1440px)** with multi-threaded edit baking and Lanczos-3 downscaling — originals are never modified. Move Rejects safely to the OS Trash.
+- **RAW+JPEG Sidecar Pairing & Optional `.xmp` Sidecars:** Keep matching `.RAF`/`.NEF`/`.ARW`/`.CR3`/`.DNG` files paired across Import, Export, and Trash, and opt in to standard `.xmp` sidecars (`xmp:Rating`, `digiKam:PickLabel`, `dc:subject`) via **Settings (`,`)**.
+- **Camera / SD Card Import (`I`):** Recursively scans connected SD cards and external drives (`DCIM/...`), visually reviews thumbnails with `Shift+Click` / `Ctrl+Click` selection, skips duplicates, creates optional subfolders, and safely copies photos (plus paired RAW & `.xmp` sidecars) without touching originals.
 
 ---
 
@@ -91,8 +92,12 @@ You can also pass a folder or image path directly:
 | `O` | Open folder dialog |
 | `←` / `→` (or `K` / `J`) | Previous / Next photo |
 | `Z` | Toggle **1:1 Physical-Pixel Loupe** |
+| `E` / `L` | Toggle GPU **Focus Peaking** / **Highlight-Shadow Clipping** |
 | `W` | Toggle **Draggable Split-Screen A/B Wipe** |
-| `C` | Toggle full-frame **Baseline Compare** |
+| `C` | Toggle full-frame **Baseline / Original Compare** |
+| `[` / `]` | Rotate **90° CCW / CW** (non-destructive) |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | **Undo / Redo** edits |
+| `Ctrl+Shift+C` / `Ctrl+Shift+V` | **Copy / Paste Edits** (single photo or Grid batch) |
 | `Tab` / `H` | Toggle **Focus / Immersion Mode** (`Esc` exits) |
 | `F` / `0` | Fit to window |
 | `1` / `2` | `100%` (1:1 physical pixels) / `200%` |

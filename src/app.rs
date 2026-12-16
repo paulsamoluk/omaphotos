@@ -2,25 +2,31 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use iced::event;
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::mouse;
 use iced::widget::{
     button, canvas, column, container, image as iced_image, mouse_area, operation, pick_list,
-    responsive, row, scrollable, shader, slider, space, text, text_input, toggler,
+    responsive, row, scrollable, shader, slider, space, text, text_input, toggler, tooltip,
 };
 use iced::{Alignment, Background, Border, Color, Element, Event, Length, Padding, Subscription, Task};
 
 use crate::decoder::{
-    DecodedPhoto, ThumbnailData, decode_photo, generate_thumbnail, scan_folder_with_options,
+    DecodedPhoto, ThumbnailData, decode_photo, generate_thumbnail, paired_raw_ext,
+    scan_folder_with_options,
 };
-use crate::export::{ExportSummary, TrashSummary, export_photos, move_to_trash};
+use crate::export::{ExportPreset, ExportSummary, TrashSummary, export_photos, move_to_trash};
 use crate::histogram::HistogramWidget;
+use crate::icons::{IconKind, ToneCurveEvent, tone_curve_widget, toolbar_icon};
 use crate::import::{
     ImportCandidate, ImportSummary, execute_import, refresh_duplicate_flags, scan_import_source,
 };
-use crate::library::{CullFlag, GridFilter, LibraryIndex};
+use crate::library::{
+    CropAspect, CullFlag, GridFilter, GridSort, LibraryIndex, LibraryScope, PhotoEdits,
+    date_day_key, date_sort_key, format_day_label, format_month_label,
+};
 use crate::photo_shader::{
     CanvasEvent, FilterMode, PhotoCanvasProgram, RenderSettings, ViewTransform, detect_gpu_info,
 };
@@ -47,6 +53,7 @@ pub enum ViewMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
     Info,
+    Edit,
     RenderLab,
 }
 
@@ -120,6 +127,9 @@ pub enum Message {
     ToggleCompare,
     ToggleSplitWipe,
     ToggleLoupe,
+    ToggleFocusPeaking,
+    ToggleClippingOverlay,
+    SetPairRawFiles(bool),
     ToggleImmersion,
     ToggleRenderLab,
     SetInspectorTab(InspectorTab),
@@ -142,6 +152,10 @@ pub enum Message {
     ApplyTagSuggestion(String),
     RemoveTag(String),
     SetGridFilter(GridFilter),
+    SetGridSort(GridSort),
+    OpenLibraryScope(LibraryScope),
+    ToggleLibraryTags,
+    ToggleLibraryTimeline,
     SetCameraFilter(Option<String>),
     SetTagFilter(Option<String>),
     StartSearch,
@@ -149,8 +163,36 @@ pub enum Message {
     SearchQueryChanged(String),
     ResetGridFilters,
     ExportPicksDialog,
+    OpenExportModal(bool),
+    CloseExportModal,
+    SetExportPreset(ExportPreset),
+    ExportChooseDest,
     ExportPicksDestChosen(Option<PathBuf>),
+    RunSmartExport,
     ExportFinished(Result<ExportSummary, String>),
+    RotateActive(i8),
+    SetStraighten(f32),
+    SetCropAspect(CropAspect),
+    SetCropScale(f32),
+    SetCropOffsetX(f32),
+    SetCropOffsetY(f32),
+    SetExposure(f32),
+    SetContrast(f32),
+    SetHighlights(f32),
+    SetShadows(f32),
+    SetTemperature(f32),
+    SetTint(f32),
+    SetSaturation(f32),
+    SetCurveShadows(f32),
+    SetCurveMidtones(f32),
+    SetCurveHighlights(f32),
+    ToneCurve(ToneCurveEvent),
+    SetVignette(f32),
+    ResetPhotoEdits,
+    CopyPhotoEdits,
+    PastePhotoEdits,
+    UndoEdit,
+    RedoEdit,
     RequestTrashRejects,
     CancelTrashRejects,
     ConfirmTrashRejects,
@@ -237,6 +279,10 @@ pub struct OmaphotosApp {
     scale_factor_bits: Arc<AtomicU32>,
 
     grid_filter: GridFilter,
+    grid_sort: GridSort,
+    library_scope: Option<LibraryScope>,
+    library_tags_expanded: bool,
+    library_timeline_expanded: bool,
     camera_filter: Option<String>,
     tag_filter: Option<String>,
     search_query: String,
@@ -244,6 +290,15 @@ pub struct OmaphotosApp {
     search_input_id: iced::widget::Id,
     confirm_trash_rejects: bool,
     action_notice: Option<String>,
+    export_modal_open: bool,
+    export_picks_mode: bool,
+    export_preset: ExportPreset,
+    export_dest: PathBuf,
+    exporting_now: bool,
+    copied_edits: Option<PhotoEdits>,
+    edit_undo: HashMap<PathBuf, Vec<PhotoEdits>>,
+    edit_redo: HashMap<PathBuf, Vec<PhotoEdits>>,
+    last_edit_op: Option<(PathBuf, &'static str, Instant)>,
     grid_thumb_size: f32,
     grid_selected: HashSet<usize>,
     grid_anchor: Option<usize>,
@@ -320,6 +375,10 @@ impl OmaphotosApp {
             viewport_logical: [1200.0, 800.0],
             scale_factor_bits: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             grid_filter: GridFilter::All,
+            grid_sort: GridSort::DateNewest,
+            library_scope: None,
+            library_tags_expanded: false,
+            library_timeline_expanded: false,
             camera_filter: None,
             tag_filter: None,
             search_query: String::new(),
@@ -327,6 +386,17 @@ impl OmaphotosApp {
             search_input_id: iced::widget::Id::new("omaphotos_search_input"),
             confirm_trash_rejects: false,
             action_notice: None,
+            export_modal_open: false,
+            export_picks_mode: true,
+            export_preset: ExportPreset::Original,
+            export_dest: default_pictures_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("Omaphotos Export"),
+            exporting_now: false,
+            copied_edits: None,
+            edit_undo: HashMap::new(),
+            edit_redo: HashMap::new(),
+            last_edit_op: None,
             grid_thumb_size: 210.0,
             grid_selected: HashSet::new(),
             grid_anchor: None,
@@ -461,6 +531,32 @@ impl OmaphotosApp {
         }
     }
 
+    fn apply_active_edit(&mut self, op_key: &'static str, mutate: impl FnOnce(&mut PhotoEdits)) {
+        let Some(path) = self.files.get(self.current_index).cloned() else {
+            return;
+        };
+        let old = self.library.get(&path).edits;
+        let mut next = old;
+        mutate(&mut next);
+        if next == old {
+            return;
+        }
+        let now = Instant::now();
+        let coalesce = self.last_edit_op.as_ref().is_some_and(|(p, k, t)| {
+            *p == path && *k == op_key && now.duration_since(*t) < Duration::from_millis(600)
+        });
+        if !coalesce {
+            let stack = self.edit_undo.entry(path.clone()).or_default();
+            stack.push(old);
+            if stack.len() > 64 {
+                stack.remove(0);
+            }
+        }
+        self.edit_redo.remove(&path);
+        self.last_edit_op = Some((path.clone(), op_key, now));
+        self.library.set_edits(&path, next);
+    }
+
     fn ensure_dir_children(&mut self, dir: &PathBuf) {
         if !self.dir_children_cache.contains_key(dir) {
             self.dir_children_cache
@@ -481,6 +577,7 @@ impl OmaphotosApp {
             self.dir_children_cache.clear();
         }
         self.ensure_dir_children(&self.tree_root.clone());
+        self.library_scope = None;
         self.folder = Some(dir.clone());
         self.app_settings.last_folder = Some(dir);
         self.app_settings.last_tree_root = Some(self.tree_root.clone());
@@ -503,6 +600,19 @@ impl OmaphotosApp {
             }
         }
 
+        self.load_file_list(files, index)
+    }
+
+    fn open_library_scope(&mut self, scope: LibraryScope) -> Task<Message> {
+        self.show_settings = false;
+        self.import.open = false;
+        self.view_mode = ViewMode::Grid;
+        let files = self.library.query_scope(&scope);
+        self.library_scope = Some(scope);
+        self.load_file_list(files, 0)
+    }
+
+    fn load_file_list(&mut self, files: Vec<PathBuf>, index: usize) -> Task<Message> {
         self.files = files;
         self.current_index = index.min(self.files.len().saturating_sub(1));
         self.compare_right_index = if self.files.len() > 1 {
@@ -576,7 +686,8 @@ impl OmaphotosApp {
     }
 
     fn filtered_indices(&self) -> Vec<usize> {
-        self.files
+        let mut indices: Vec<usize> = self
+            .files
             .iter()
             .enumerate()
             .filter(|(_, p)| {
@@ -589,7 +700,83 @@ impl OmaphotosApp {
                 )
             })
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+
+        let fname_key = |idx: usize| -> String {
+            self.files[idx]
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        };
+
+        match self.grid_sort {
+            GridSort::Filename => {
+                indices.sort_by(|&a, &b| fname_key(a).cmp(&fname_key(b)));
+            }
+            GridSort::DateNewest => {
+                indices.sort_by(|&a, &b| {
+                    let ma = self.library.get(&self.files[a]);
+                    let mb = self.library.get(&self.files[b]);
+                    let da = date_sort_key(ma.date_taken.as_deref());
+                    let db = date_sort_key(mb.date_taken.as_deref());
+                    match (da, db) {
+                        (Some(ka), Some(kb)) => kb.cmp(&ka).then_with(|| fname_key(a).cmp(&fname_key(b))),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => fname_key(a).cmp(&fname_key(b)),
+                    }
+                });
+            }
+            GridSort::DateOldest => {
+                indices.sort_by(|&a, &b| {
+                    let ma = self.library.get(&self.files[a]);
+                    let mb = self.library.get(&self.files[b]);
+                    let da = date_sort_key(ma.date_taken.as_deref());
+                    let db = date_sort_key(mb.date_taken.as_deref());
+                    match (da, db) {
+                        (Some(ka), Some(kb)) => ka.cmp(&kb).then_with(|| fname_key(a).cmp(&fname_key(b))),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => fname_key(a).cmp(&fname_key(b)),
+                    }
+                });
+            }
+            GridSort::Rating => {
+                let flag_rank = |f: CullFlag| -> u8 {
+                    match f {
+                        CullFlag::Pick => 2,
+                        CullFlag::Unflagged => 1,
+                        CullFlag::Reject => 0,
+                    }
+                };
+                indices.sort_by(|&a, &b| {
+                    let ma = self.library.get(&self.files[a]);
+                    let mb = self.library.get(&self.files[b]);
+                    mb.rating
+                        .cmp(&ma.rating)
+                        .then_with(|| flag_rank(mb.flag).cmp(&flag_rank(ma.flag)))
+                        .then_with(|| fname_key(a).cmp(&fname_key(b)))
+                });
+            }
+            GridSort::Camera => {
+                indices.sort_by(|&a, &b| {
+                    let ma = self.library.get(&self.files[a]);
+                    let mb = self.library.get(&self.files[b]);
+                    match (ma.camera, mb.camera) {
+                        (Some(ca), Some(cb)) => ca
+                            .to_ascii_lowercase()
+                            .cmp(&cb.to_ascii_lowercase())
+                            .then_with(|| fname_key(a).cmp(&fname_key(b))),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => fname_key(a).cmp(&fname_key(b)),
+                    }
+                });
+            }
+        }
+
+        indices
     }
 
     fn available_cameras(&self) -> Vec<String> {
@@ -1013,9 +1200,10 @@ impl OmaphotosApp {
                     dest.display()
                 ));
 
+                let include_raw = self.app_settings.pair_raw_files;
                 return Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || execute_import(sources, dest))
+                        tokio::task::spawn_blocking(move || execute_import(sources, dest, include_raw))
                             .await
                             .unwrap_or_else(|e| Err(e.to_string()))
                     },
@@ -1486,6 +1674,21 @@ impl OmaphotosApp {
             Message::ToggleLoupe => {
                 self.settings.loupe_enabled = !self.settings.loupe_enabled;
             }
+            Message::ToggleFocusPeaking => {
+                self.settings.focus_peaking = !self.settings.focus_peaking;
+            }
+            Message::ToggleClippingOverlay => {
+                self.settings.clipping_overlay = !self.settings.clipping_overlay;
+            }
+            Message::SetPairRawFiles(enabled) => {
+                self.app_settings.pair_raw_files = enabled;
+                self.app_settings.save();
+                self.settings_status = Some(if enabled {
+                    "RAW+JPEG sidecar pairing enabled for Import, Export & Trash.".to_string()
+                } else {
+                    "RAW+JPEG sidecar pairing disabled.".to_string()
+                });
+            }
             Message::ToggleImmersion => {
                 if self.view_mode == ViewMode::Photo {
                     self.immersion_mode = !self.immersion_mode;
@@ -1662,6 +1865,18 @@ impl OmaphotosApp {
             Message::SetGridFilter(f) => {
                 self.grid_filter = f;
             }
+            Message::SetGridSort(s) => {
+                self.grid_sort = s;
+            }
+            Message::OpenLibraryScope(scope) => {
+                return self.open_library_scope(scope);
+            }
+            Message::ToggleLibraryTags => {
+                self.library_tags_expanded = !self.library_tags_expanded;
+            }
+            Message::ToggleLibraryTimeline => {
+                self.library_timeline_expanded = !self.library_timeline_expanded;
+            }
             Message::SetCameraFilter(cam) => {
                 self.camera_filter = cam;
             }
@@ -1687,15 +1902,40 @@ impl OmaphotosApp {
                 self.editing_search = false;
             }
             Message::ExportPicksDialog => {
-                let start_dir = self
-                    .folder
-                    .clone()
-                    .or_else(default_pictures_dir)
-                    .unwrap_or_else(|| self.tree_root.clone());
+                return self.update(Message::OpenExportModal(true));
+            }
+            Message::OpenExportModal(picks_mode) => {
+                self.export_picks_mode = picks_mode;
+                self.export_modal_open = true;
+                self.show_settings = false;
+                self.import.open = false;
+                if let Some(folder) = &self.folder {
+                    if self.export_dest == PathBuf::from(".") {
+                        self.export_dest = folder.join("Export");
+                    }
+                }
+            }
+            Message::CloseExportModal => {
+                if !self.exporting_now {
+                    self.export_modal_open = false;
+                }
+            }
+            Message::SetExportPreset(preset) => {
+                self.export_preset = preset;
+            }
+            Message::ExportChooseDest => {
+                let start_dir = if self.export_dest.is_dir() {
+                    self.export_dest.clone()
+                } else {
+                    self.folder
+                        .clone()
+                        .or_else(default_pictures_dir)
+                        .unwrap_or_else(|| self.tree_root.clone())
+                };
                 return Task::perform(
                     async move {
                         let mut dlg = rfd::AsyncFileDialog::new()
-                            .set_title("Choose Destination Folder to Export Picks");
+                            .set_title("Choose Export Destination Folder");
                         if start_dir.is_dir() {
                             dlg = dlg.set_directory(&start_dir);
                         }
@@ -1705,54 +1945,240 @@ impl OmaphotosApp {
                 );
             }
             Message::ExportPicksDestChosen(Some(dest)) => {
-                let picks: Vec<PathBuf> = self
-                    .files
-                    .iter()
-                    .filter(|p| self.library.get(p).flag == CullFlag::Pick)
-                    .cloned()
-                    .collect();
-                if picks.is_empty() {
+                self.export_dest = dest;
+            }
+            Message::ExportPicksDestChosen(None) => {}
+            Message::RunSmartExport => {
+                if self.exporting_now {
                     return Task::none();
                 }
-                self.action_notice = Some(format!("Exporting {} pick(s)…", picks.len()));
+                let sources: Vec<(PathBuf, PhotoEdits)> = if self.export_picks_mode {
+                    self.files
+                        .iter()
+                        .filter_map(|p| {
+                            let m = self.library.get(p);
+                            if m.flag == CullFlag::Pick {
+                                Some((p.clone(), m.edits))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                } else if let Some(p) = self.files.get(self.current_index) {
+                    let m = self.library.get(p);
+                    vec![(p.clone(), m.edits)]
+                } else {
+                    Vec::new()
+                };
+                if sources.is_empty() {
+                    return Task::none();
+                }
+                self.exporting_now = true;
+                let count = sources.len();
+                self.action_notice = Some(format!(
+                    "Exporting {} photo{} ({})…",
+                    count,
+                    if count == 1 { "" } else { "s" },
+                    self.export_preset.label()
+                ));
+                let dest = self.export_dest.clone();
+                let preset = self.export_preset;
+                let include_raw = self.app_settings.pair_raw_files;
                 return Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || export_photos(picks, dest))
-                            .await
-                            .unwrap_or_else(|e| Err(e.to_string()))
+                        tokio::task::spawn_blocking(move || {
+                            export_photos(sources, dest, preset, include_raw)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
                     },
                     Message::ExportFinished,
                 );
             }
-            Message::ExportPicksDestChosen(None) => {}
-            Message::ExportFinished(res) => match res {
-                Ok(summary) => {
-                    let folder_name = summary
-                        .dest_dir
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("destination");
-                    self.action_notice = Some(if summary.failed == 0 {
-                        format!(
-                            "Exported {} pick{} to \"{}\"",
-                            summary.exported,
-                            if summary.exported == 1 { "" } else { "s" },
-                            folder_name
-                        )
-                    } else {
-                        format!(
-                            "Exported {} pick{} ({} failed) to \"{}\"",
-                            summary.exported,
-                            if summary.exported == 1 { "" } else { "s" },
-                            summary.failed,
-                            folder_name
-                        )
-                    });
+            Message::ExportFinished(res) => {
+                self.exporting_now = false;
+                self.export_modal_open = false;
+                match res {
+                    Ok(summary) => {
+                        let folder_name = summary
+                            .dest_dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("destination");
+                        self.action_notice = Some(if summary.failed == 0 {
+                            format!(
+                                "Exported {} photo{} to \"{}\"",
+                                summary.exported,
+                                if summary.exported == 1 { "" } else { "s" },
+                                folder_name
+                            )
+                        } else {
+                            format!(
+                                "Exported {} photo{} ({} failed) to \"{}\"",
+                                summary.exported,
+                                if summary.exported == 1 { "" } else { "s" },
+                                summary.failed,
+                                folder_name
+                            )
+                        });
+                    }
+                    Err(e) => {
+                        self.action_notice = Some(format!("Export failed: {}", e));
+                    }
                 }
-                Err(e) => {
-                    self.action_notice = Some(format!("Export failed: {}", e));
+            }
+            Message::RotateActive(delta) => {
+                self.apply_active_edit("rotate", |e| {
+                    e.rotate_steps = ((e.rotate_steps as i8 + delta).rem_euclid(4)) as u8;
+                });
+            }
+            Message::SetStraighten(v) => {
+                self.apply_active_edit("straighten", |e| e.straighten_deg = v.clamp(-15.0, 15.0));
+            }
+            Message::SetCropAspect(asp) => {
+                self.apply_active_edit("crop_aspect", |e| e.crop_aspect = asp);
+            }
+            Message::SetCropScale(v) => {
+                self.apply_active_edit("crop_scale", |e| e.crop_scale = v.clamp(0.35, 1.0));
+            }
+            Message::SetCropOffsetX(v) => {
+                self.apply_active_edit("crop_x", |e| e.crop_offset_x = v.clamp(-0.5, 0.5));
+            }
+            Message::SetCropOffsetY(v) => {
+                self.apply_active_edit("crop_y", |e| e.crop_offset_y = v.clamp(-0.5, 0.5));
+            }
+            Message::SetExposure(v) => {
+                self.apply_active_edit("exposure", |e| e.exposure = v.clamp(-2.0, 2.0));
+            }
+            Message::SetContrast(v) => {
+                self.apply_active_edit("contrast", |e| e.contrast = v.clamp(-1.0, 1.0));
+            }
+            Message::SetHighlights(v) => {
+                self.apply_active_edit("highlights", |e| e.highlights = v.clamp(-1.0, 1.0));
+            }
+            Message::SetShadows(v) => {
+                self.apply_active_edit("shadows", |e| e.shadows = v.clamp(-1.0, 1.0));
+            }
+            Message::SetTemperature(v) => {
+                self.apply_active_edit("temp", |e| e.temperature = v.clamp(-1.0, 1.0));
+            }
+            Message::SetTint(v) => {
+                self.apply_active_edit("tint", |e| e.tint = v.clamp(-1.0, 1.0));
+            }
+            Message::SetSaturation(v) => {
+                self.apply_active_edit("sat", |e| e.saturation = v.clamp(-1.0, 1.0));
+            }
+            Message::SetCurveShadows(v) => {
+                self.apply_active_edit("curve_s", |e| e.curve_shadows = v.clamp(-0.5, 0.5));
+            }
+            Message::SetCurveMidtones(v) => {
+                self.apply_active_edit("curve_m", |e| e.curve_midtones = v.clamp(-0.5, 0.5));
+            }
+            Message::SetCurveHighlights(v) => {
+                self.apply_active_edit("curve_h", |e| e.curve_highlights = v.clamp(-0.5, 0.5));
+            }
+            Message::ToneCurve(ev) => {
+                let op = match ev {
+                    ToneCurveEvent::SetPoint(0, _) => "curve_s",
+                    ToneCurveEvent::SetPoint(1, _) => "curve_m",
+                    ToneCurveEvent::SetPoint(2, _) => "curve_h",
+                    _ => "curve_reset",
+                };
+                self.apply_active_edit(op, |edits| match ev {
+                    ToneCurveEvent::SetPoint(0, v) => {
+                        edits.curve_shadows = v.clamp(-0.5, 0.5);
+                    }
+                    ToneCurveEvent::SetPoint(1, v) => {
+                        edits.curve_midtones = v.clamp(-0.5, 0.5);
+                    }
+                    ToneCurveEvent::SetPoint(2, v) => {
+                        edits.curve_highlights = v.clamp(-0.5, 0.5);
+                    }
+                    ToneCurveEvent::SetPoint(_, _) => {}
+                    ToneCurveEvent::Reset => {
+                        edits.curve_shadows = 0.0;
+                        edits.curve_midtones = 0.0;
+                        edits.curve_highlights = 0.0;
+                    }
+                });
+            }
+            Message::SetVignette(v) => {
+                self.apply_active_edit("vignette", |e| e.vignette = v.clamp(-1.0, 1.0));
+            }
+            Message::ResetPhotoEdits => {
+                self.apply_active_edit("reset_all", |e| *e = PhotoEdits::default());
+            }
+            Message::CopyPhotoEdits => {
+                if let Some(path) = self.files.get(self.current_index) {
+                    let edits = self.library.get(path).edits;
+                    self.copied_edits = Some(edits);
+                    self.action_notice = Some("Copied tone, color, curve & vignette edits".to_string());
                 }
-            },
+            }
+            Message::PastePhotoEdits => {
+                let Some(src) = self.copied_edits else {
+                    return Task::none();
+                };
+                let paste_look = |dst: &mut PhotoEdits| {
+                    dst.exposure = src.exposure;
+                    dst.contrast = src.contrast;
+                    dst.highlights = src.highlights;
+                    dst.shadows = src.shadows;
+                    dst.temperature = src.temperature;
+                    dst.tint = src.tint;
+                    dst.saturation = src.saturation;
+                    dst.curve_shadows = src.curve_shadows;
+                    dst.curve_midtones = src.curve_midtones;
+                    dst.curve_highlights = src.curve_highlights;
+                    dst.vignette = src.vignette;
+                };
+
+                if self.view_mode == ViewMode::Grid && !self.grid_selected.is_empty() {
+                    let targets: Vec<PathBuf> = self
+                        .grid_selected
+                        .iter()
+                        .filter_map(|&i| self.files.get(i).cloned())
+                        .collect();
+                    let n = targets.len();
+                    for p in targets {
+                        let old = self.library.get(&p).edits;
+                        let mut next = old;
+                        paste_look(&mut next);
+                        if next != old {
+                            self.edit_undo.entry(p.clone()).or_default().push(old);
+                            self.edit_redo.remove(&p);
+                            self.library.set_edits(&p, next);
+                        }
+                    }
+                    self.batch_tag_status = Some(format!(
+                        "Pasted edits to {} photo{}",
+                        n,
+                        if n == 1 { "" } else { "s" }
+                    ));
+                } else {
+                    self.apply_active_edit("paste_edits", paste_look);
+                }
+            }
+            Message::UndoEdit => {
+                if let Some(path) = self.files.get(self.current_index).cloned() {
+                    if let Some(prev) = self.edit_undo.get_mut(&path).and_then(|s| s.pop()) {
+                        let cur = self.library.get(&path).edits;
+                        self.edit_redo.entry(path.clone()).or_default().push(cur);
+                        self.last_edit_op = None;
+                        self.library.set_edits(&path, prev);
+                    }
+                }
+            }
+            Message::RedoEdit => {
+                if let Some(path) = self.files.get(self.current_index).cloned() {
+                    if let Some(next) = self.edit_redo.get_mut(&path).and_then(|s| s.pop()) {
+                        let cur = self.library.get(&path).edits;
+                        self.edit_undo.entry(path.clone()).or_default().push(cur);
+                        self.last_edit_op = None;
+                        self.library.set_edits(&path, next);
+                    }
+                }
+            }
             Message::RequestTrashRejects => {
                 self.confirm_trash_rejects = true;
             }
@@ -1771,9 +2197,10 @@ impl OmaphotosApp {
                     return Task::none();
                 }
                 self.action_notice = Some(format!("Moving {} rejected photo(s) to Trash…", rejects.len()));
+                let include_raw = self.app_settings.pair_raw_files;
                 return Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || move_to_trash(rejects))
+                        tokio::task::spawn_blocking(move || move_to_trash(rejects, include_raw))
                             .await
                             .unwrap_or_else(|e| Err(e.to_string()))
                     },
@@ -1848,6 +2275,12 @@ impl OmaphotosApp {
                         }
                         return Task::none();
                     }
+                    if self.export_modal_open {
+                        if !self.exporting_now {
+                            self.export_modal_open = false;
+                        }
+                        return Task::none();
+                    }
                 }
 
                 // While the Import dialog is open, don't trigger background viewer shortcuts.
@@ -1855,8 +2288,25 @@ impl OmaphotosApp {
                     return Task::none();
                 }
 
-                // Don't hijack OS/WM combos (Ctrl/Alt/Super + key).
-                if modifiers.control() || modifiers.alt() || modifiers.logo() {
+                // Handle Ctrl+Z / Ctrl+Shift+Z (Undo/Redo) and Ctrl+Shift+C/V (Copy/Paste Edits)
+                if modifiers.control() && !modifiers.alt() && !modifiers.logo() {
+                    if let Key::Character(c) = key.as_ref() {
+                        match c.to_ascii_lowercase().as_str() {
+                            "z" if modifiers.shift() => return self.update(Message::RedoEdit),
+                            "z" => return self.update(Message::UndoEdit),
+                            "y" => return self.update(Message::RedoEdit),
+                            "c" if modifiers.shift() => return self.update(Message::CopyPhotoEdits),
+                            "v" if modifiers.shift() => {
+                                return self.update(Message::PastePhotoEdits);
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Task::none();
+                }
+
+                // Don't hijack other OS/WM combos (Alt/Super + key).
+                if modifiers.alt() || modifiers.logo() {
                     return Task::none();
                 }
 
@@ -1914,6 +2364,20 @@ impl OmaphotosApp {
                         "c" => return self.update(Message::ToggleCompare),
                         "w" => return self.update(Message::ToggleSplitWipe),
                         "z" => return self.update(Message::ToggleLoupe),
+                        "e" => return self.update(Message::ToggleFocusPeaking),
+                        "l" => return self.update(Message::ToggleClippingOverlay),
+                        "[" => {
+                            if self.view_mode == ViewMode::Photo {
+                                return self.update(Message::RotateActive(-1));
+                            }
+                            return Task::none();
+                        }
+                        "]" => {
+                            if self.view_mode == ViewMode::Photo {
+                                return self.update(Message::RotateActive(1));
+                            }
+                            return Task::none();
+                        }
                         "p" => return self.update(Message::SetCullFlag(CullFlag::Pick)),
                         "x" => return self.update(Message::SetCullFlag(CullFlag::Reject)),
                         "u" => return self.update(Message::SetCullFlag(CullFlag::Unflagged)),
@@ -2030,6 +2494,8 @@ impl OmaphotosApp {
             let top_bar = self.view_top_bar();
             let center_area: Element<'_, Message> = if self.import.open {
                 self.view_import_panel()
+            } else if self.export_modal_open {
+                self.view_export_panel()
             } else if self.show_settings {
                 self.view_settings_panel()
             } else {
@@ -2137,7 +2603,7 @@ impl OmaphotosApp {
                     .and_then(|n| n.to_str())
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| fav.to_string_lossy().to_string());
-                let active = self.folder.as_ref() == Some(fav);
+                let active = self.library_scope.is_none() && self.folder.as_ref() == Some(fav);
 
                 let fav_btn = self.sidebar_icon_row_button(
                     "★",
@@ -2184,8 +2650,10 @@ impl OmaphotosApp {
             .map(|s| s.to_string())
             .unwrap_or_else(|| self.tree_root.to_string_lossy().to_string());
 
+        let in_folder_mode = self.library_scope.is_none();
+
         let can_go_up = self.tree_root.parent().is_some();
-        let root_active = self.folder.as_ref() == Some(&self.tree_root);
+        let root_active = in_folder_mode && self.folder.as_ref() == Some(&self.tree_root);
         let up_row = row![
             self.sidebar_row_button(
                 &root_name,
@@ -2225,8 +2693,9 @@ impl OmaphotosApp {
             );
         } else {
             for drive in &self.external_drives {
-                let active = self.folder.as_ref() == Some(&drive.path)
-                    || self.tree_root.starts_with(&drive.path);
+                let active = in_folder_mode
+                    && (self.folder.as_ref() == Some(&drive.path)
+                        || self.tree_root.starts_with(&drive.path));
                 let dot_icon = if active { "●" } else { "○" };
                 let dot_color = if active { p.accent } else { p.text_muted };
                 drives_list = drives_list.push(self.sidebar_icon_row_button(
@@ -2320,7 +2789,139 @@ impl OmaphotosApp {
         })
         .on_press(Message::ToggleIncludeSubfolders);
 
+        // Cross-folder LIBRARY section
+        let total_lib = self.library.total_count();
+        let picks_lib = self.library.picks_count();
+        let rated_lib = self.library.rated_count();
+        let lib_tags = self.library.all_tag_counts();
+        let lib_months = self.library.timeline_months();
+
+        let mut library_col = column![
+            self.sidebar_count_row_button(
+                "◈",
+                11.0,
+                p.text_secondary,
+                "All Photos",
+                total_lib,
+                self.library_scope == Some(LibraryScope::AllIndexed),
+                Message::OpenLibraryScope(LibraryScope::AllIndexed),
+            ),
+            row![
+                space::horizontal().width(Length::Fixed(12.0)),
+                self.sidebar_count_row_button(
+                    "●",
+                    11.0,
+                    Color::from_rgb8(0x6A, 0xCF, 0x88),
+                    "All Picks",
+                    picks_lib,
+                    self.library_scope == Some(LibraryScope::Picks),
+                    Message::OpenLibraryScope(LibraryScope::Picks),
+                ),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                space::horizontal().width(Length::Fixed(12.0)),
+                self.sidebar_count_row_button(
+                    "★",
+                    11.0,
+                    p.accent,
+                    "Rated",
+                    rated_lib,
+                    self.library_scope == Some(LibraryScope::Rated),
+                    Message::OpenLibraryScope(LibraryScope::Rated),
+                ),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(2);
+
+        // Expandable Tags group
+        if !lib_tags.is_empty() {
+            let tags_chev = if self.library_tags_expanded { "▾" } else { "▸" };
+            library_col = library_col.push(
+                row![
+                    space::horizontal().width(Length::Fixed(12.0)),
+                    self.sidebar_count_row_button(
+                        tags_chev,
+                        15.0,
+                        p.text_secondary,
+                        "Tags",
+                        lib_tags.len(),
+                        false,
+                        Message::ToggleLibraryTags,
+                    ),
+                ]
+                .align_y(Alignment::Center),
+            );
+            if self.library_tags_expanded {
+                for (tag, count) in lib_tags.iter().take(24) {
+                    let active =
+                        self.library_scope.as_ref() == Some(&LibraryScope::Tag(tag.clone()));
+                    library_col = library_col.push(
+                        row![
+                            space::horizontal().width(Length::Fixed(26.0)),
+                            self.sidebar_count_row_button(
+                                "#",
+                                11.0,
+                                p.text_muted,
+                                tag,
+                                *count,
+                                active,
+                                Message::OpenLibraryScope(LibraryScope::Tag(tag.clone())),
+                            ),
+                        ]
+                        .align_y(Alignment::Center),
+                    );
+                }
+            }
+        }
+
+        // Expandable Timeline (Year / Month) group
+        if !lib_months.is_empty() {
+            let tl_chev = if self.library_timeline_expanded { "▾" } else { "▸" };
+            library_col = library_col.push(
+                row![
+                    space::horizontal().width(Length::Fixed(12.0)),
+                    self.sidebar_count_row_button(
+                        tl_chev,
+                        15.0,
+                        p.text_secondary,
+                        "Timeline",
+                        lib_months.len(),
+                        false,
+                        Message::ToggleLibraryTimeline,
+                    ),
+                ]
+                .align_y(Alignment::Center),
+            );
+            if self.library_timeline_expanded {
+                for (ym, count) in lib_months.iter().take(24) {
+                    let active =
+                        self.library_scope.as_ref() == Some(&LibraryScope::Month(ym.clone()));
+                    let label = format_month_label(ym);
+                    library_col = library_col.push(
+                        row![
+                            space::horizontal().width(Length::Fixed(26.0)),
+                            self.sidebar_count_row_button(
+                                "·",
+                                11.0,
+                                p.text_muted,
+                                &label,
+                                *count,
+                                active,
+                                Message::OpenLibraryScope(LibraryScope::Month(ym.clone())),
+                            ),
+                        ]
+                        .align_y(Alignment::Center),
+                    );
+                }
+            }
+        }
+
         let sidebar_content = column![
+            text("LIBRARY").size(11).color(p.text_muted),
+            library_col,
+            self.divider(),
             row![
                 text("FAVORITES").size(11).color(p.text_muted),
                 space::horizontal(),
@@ -2379,7 +2980,7 @@ impl OmaphotosApp {
         }
         let p = &self.palette;
         let is_expanded = self.expanded_dirs.contains(dir);
-        let is_active = self.folder.as_ref() == Some(dir);
+        let is_active = self.library_scope.is_none() && self.folder.as_ref() == Some(dir);
 
         let name = dir
             .file_name()
@@ -2531,24 +3132,43 @@ impl OmaphotosApp {
         .align_y(Alignment::Center);
 
         let body: Element<'_, Message> = match self.settings_tab {
-            SettingsTab::General => column![
-                text("METADATA & SIDECARS").size(11).color(p.text_muted),
-                xmp_toggle,
-                sync_row,
-                self.divider(),
-                text("RENDERING DEFAULTS").size(11).color(p.text_muted),
-                render_defaults_row,
-                self.divider(),
-                text("STORAGE").size(11).color(p.text_muted),
-                self.diag_row("Settings File", &cfg_path),
-                self.diag_row(
-                    "Favorites Saved",
-                    &format!("{} folder(s)", self.app_settings.favorites.len())
-                ),
-                status_el,
-            ]
-            .spacing(14)
-            .into(),
+            SettingsTab::General => {
+                let raw_pair_toggle = row![
+                    column![
+                        text("RAW+JPEG Sidecar Pairing")
+                            .size(14)
+                            .color(p.text_primary),
+                        text("Keep matching camera RAW files (.RAF, .NEF, .ARW, .CR3, .DNG) paired with their JPEGs during Import, Export Picks, and Trash Rejects.")
+                            .size(12)
+                            .color(p.text_secondary),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                    toggler(self.app_settings.pair_raw_files).on_toggle(Message::SetPairRawFiles),
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center);
+
+                column![
+                    text("METADATA & SIDECARS").size(11).color(p.text_muted),
+                    xmp_toggle,
+                    sync_row,
+                    raw_pair_toggle,
+                    self.divider(),
+                    text("RENDERING DEFAULTS").size(11).color(p.text_muted),
+                    render_defaults_row,
+                    self.divider(),
+                    text("STORAGE").size(11).color(p.text_muted),
+                    self.diag_row("Settings File", &cfg_path),
+                    self.diag_row(
+                        "Favorites Saved",
+                        &format!("{} folder(s)", self.app_settings.favorites.len())
+                    ),
+                    status_el,
+                ]
+                .spacing(14)
+                .into()
+            }
             SettingsTab::About => {
                 let version_pill = container(
                     text(version_str.clone())
@@ -2620,6 +3240,473 @@ impl OmaphotosApp {
             .max_width(720.0);
 
         let surface = p.surface;
+        let boxed = container(card).style(move |_| container::Style {
+            background: Some(Background::Color(surface)),
+            border: Border {
+                color: border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        });
+
+        container(scrollable(
+            container(boxed)
+                .width(Length::Fill)
+                .padding(Padding::from([28, 28]))
+                .align_x(Alignment::Center),
+        ))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_edit_tab<'a>(
+        &self,
+        tab_bar: iced::widget::Row<'a, Message>,
+        edits: &PhotoEdits,
+    ) -> Element<'a, Message> {
+        let p = &self.palette;
+        let has_edits = !edits.is_default();
+
+        let slider_row = |label: &'static str,
+                          val_str: String,
+                          range: std::ops::RangeInclusive<f32>,
+                          val: f32,
+                          default_val: f32,
+                          step: f32,
+                          on_change: fn(f32) -> Message|
+         -> Element<'a, Message> {
+            mouse_area(
+                column![
+                    row![
+                        text(label).size(11).color(p.text_secondary),
+                        space::horizontal(),
+                        text(val_str)
+                            .size(11)
+                            .font(iced::Font::MONOSPACE)
+                            .color(p.text_primary),
+                    ]
+                    .align_y(Alignment::Center),
+                    slider(range, val, on_change).step(step),
+                ]
+                .spacing(3),
+            )
+            .on_double_click(on_change(default_val))
+            .into()
+        };
+
+        // 1. Rotate + Undo/Redo + Copy/Paste/Reset quick actions
+        let can_undo = self
+            .files
+            .get(self.current_index)
+            .and_then(|p| self.edit_undo.get(p))
+            .is_some_and(|s| !s.is_empty());
+        let can_redo = self
+            .files
+            .get(self.current_index)
+            .and_then(|p| self.edit_redo.get(p))
+            .is_some_and(|s| !s.is_empty());
+
+        let mut quick_row = row![
+            self.chrome_button("↺", false, Message::RotateActive(-1)),
+            self.chrome_button("↻", false, Message::RotateActive(1)),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+
+        if can_undo {
+            quick_row = quick_row.push(self.chrome_button("↶", false, Message::UndoEdit));
+        }
+        if can_redo {
+            quick_row = quick_row.push(self.chrome_button("↷", false, Message::RedoEdit));
+        }
+        quick_row = quick_row.push(space::horizontal());
+        if has_edits {
+            quick_row = quick_row.push(self.chrome_button("Reset", false, Message::ResetPhotoEdits));
+        } else {
+            quick_row = quick_row.push(text("Unedited").size(11).color(p.text_muted));
+        }
+
+        let copy_paste_row = row![
+            self.chrome_button("Copy Edits", false, Message::CopyPhotoEdits),
+            if self.copied_edits.is_some() {
+                self.chrome_button("Paste Edits", true, Message::PastePhotoEdits)
+            } else {
+                text("").into()
+            },
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        // 2. Crop & Straighten
+        let mut aspect_row = row![].spacing(4);
+        for asp in CropAspect::ALL {
+            aspect_row = aspect_row.push(self.chrome_button(
+                asp.label(),
+                edits.crop_aspect == asp,
+                Message::SetCropAspect(asp),
+            ));
+        }
+
+        let straighten_el = slider_row(
+            "Straighten",
+            format!("{:+.1}°", edits.straighten_deg),
+            -15.0..=15.0_f32,
+            edits.straighten_deg,
+            0.0,
+            0.25,
+            Message::SetStraighten,
+        );
+        let crop_zoom_el = slider_row(
+            "Crop Zoom",
+            format!("{}%", (edits.crop_scale * 100.0).round() as i32),
+            0.35..=1.0_f32,
+            edits.crop_scale,
+            1.0,
+            0.01,
+            Message::SetCropScale,
+        );
+        let crop_pos_el: Element<'a, Message> = if edits.crop_aspect != CropAspect::Original
+            || (edits.crop_scale - 1.0).abs() > 0.005
+        {
+            column![
+                slider_row(
+                    "Crop Pan X",
+                    format!("{:+.0}%", edits.crop_offset_x * 200.0),
+                    -0.5..=0.5_f32,
+                    edits.crop_offset_x,
+                    0.0,
+                    0.02,
+                    Message::SetCropOffsetX,
+                ),
+                slider_row(
+                    "Crop Pan Y",
+                    format!("{:+.0}%", edits.crop_offset_y * 200.0),
+                    -0.5..=0.5_f32,
+                    edits.crop_offset_y,
+                    0.0,
+                    0.02,
+                    Message::SetCropOffsetY,
+                ),
+            ]
+            .spacing(6)
+            .into()
+        } else {
+            text("").size(1).into()
+        };
+
+        // 3. Tone
+        let tone_col = column![
+            slider_row(
+                "Exposure",
+                format!("{:+.2} EV", edits.exposure),
+                -2.0..=2.0_f32,
+                edits.exposure,
+                0.0,
+                0.05,
+                Message::SetExposure,
+            ),
+            slider_row(
+                "Contrast",
+                format!("{:+.0}", edits.contrast * 100.0),
+                -1.0..=1.0_f32,
+                edits.contrast,
+                0.0,
+                0.02,
+                Message::SetContrast,
+            ),
+            slider_row(
+                "Highlights",
+                format!("{:+.0}", edits.highlights * 100.0),
+                -1.0..=1.0_f32,
+                edits.highlights,
+                0.0,
+                0.02,
+                Message::SetHighlights,
+            ),
+            slider_row(
+                "Shadows",
+                format!("{:+.0}", edits.shadows * 100.0),
+                -1.0..=1.0_f32,
+                edits.shadows,
+                0.0,
+                0.02,
+                Message::SetShadows,
+            ),
+        ]
+        .spacing(6);
+
+        // 4. Color
+        let color_col = column![
+            slider_row(
+                "Temperature",
+                format!("{:+.0}", edits.temperature * 100.0),
+                -1.0..=1.0_f32,
+                edits.temperature,
+                0.0,
+                0.02,
+                Message::SetTemperature,
+            ),
+            slider_row(
+                "Tint",
+                format!("{:+.0}", edits.tint * 100.0),
+                -1.0..=1.0_f32,
+                edits.tint,
+                0.0,
+                0.02,
+                Message::SetTint,
+            ),
+            slider_row(
+                "Saturation",
+                format!("{:+.0}", edits.saturation * 100.0),
+                -1.0..=1.0_f32,
+                edits.saturation,
+                0.0,
+                0.02,
+                Message::SetSaturation,
+            ),
+        ]
+        .spacing(6);
+
+        // 5. Tone Curve (directly draggable + double-click to reset)
+        let curve_graph = tone_curve_widget(
+            edits.curve_shadows,
+            edits.curve_midtones,
+            edits.curve_highlights,
+            p.accent,
+            p.border,
+            p.surface_elevated,
+            Message::ToneCurve,
+        );
+        let curve_col = column![
+            curve_graph,
+            text("Drag curve points directly · double-click to reset")
+                .size(10)
+                .color(p.text_muted),
+            slider_row(
+                "Curve Shadows",
+                format!("{:+.0}", edits.curve_shadows * 100.0),
+                -0.5..=0.5_f32,
+                edits.curve_shadows,
+                0.0,
+                0.02,
+                Message::SetCurveShadows,
+            ),
+            slider_row(
+                "Curve Midtones",
+                format!("{:+.0}", edits.curve_midtones * 100.0),
+                -0.5..=0.5_f32,
+                edits.curve_midtones,
+                0.0,
+                0.02,
+                Message::SetCurveMidtones,
+            ),
+            slider_row(
+                "Curve Highlights",
+                format!("{:+.0}", edits.curve_highlights * 100.0),
+                -0.5..=0.5_f32,
+                edits.curve_highlights,
+                0.0,
+                0.02,
+                Message::SetCurveHighlights,
+            ),
+        ]
+        .spacing(6);
+
+        // 6. Vignette
+        let vig_el = slider_row(
+            "Vignette",
+            format!("{:+.0}", edits.vignette * 100.0),
+            -1.0..=1.0_f32,
+            edits.vignette,
+            0.0,
+            0.02,
+            Message::SetVignette,
+        );
+
+        let export_btn = row![
+            space::horizontal(),
+            self.primary_button("Export Photo…", Message::OpenExportModal(false)),
+        ];
+
+        column![
+            tab_bar,
+            quick_row,
+            copy_paste_row,
+            text("Non-destructive · C/W compare · Ctrl+Z undo")
+                .size(10)
+                .color(p.text_muted),
+            self.divider(),
+            text("CROP & STRAIGHTEN").size(11).color(p.text_muted),
+            aspect_row,
+            straighten_el,
+            crop_zoom_el,
+            crop_pos_el,
+            self.divider(),
+            text("TONE").size(11).color(p.text_muted),
+            tone_col,
+            self.divider(),
+            text("COLOR").size(11).color(p.text_muted),
+            color_col,
+            self.divider(),
+            text("TONE CURVE").size(11).color(p.text_muted),
+            curve_col,
+            self.divider(),
+            text("VIGNETTE").size(11).color(p.text_muted),
+            vig_el,
+            self.divider(),
+            export_btn,
+        ]
+        .spacing(9)
+        .padding(Padding::from([14, 16]))
+        .into()
+    }
+
+    fn view_export_panel(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+        let surface = p.surface;
+        let surface_el = p.surface_elevated;
+        let border = p.border;
+
+        let picks_count = self
+            .files
+            .iter()
+            .filter(|path| self.library.get(path).flag == CullFlag::Pick)
+            .count();
+
+        let (scope_title, count_to_export) = if self.export_picks_mode {
+            (
+                format!(
+                    "Exporting {} Picked Photo{}",
+                    picks_count,
+                    if picks_count == 1 { "" } else { "s" }
+                ),
+                picks_count,
+            )
+        } else {
+            let name = self
+                .files
+                .get(self.current_index)
+                .and_then(|path| path.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("Current Photo");
+            (format!("Exporting \"{}\"", name), usize::from(!self.files.is_empty()))
+        };
+
+        let mut presets_col = column![].spacing(8);
+        for preset in ExportPreset::ALL {
+            let selected = self.export_preset == preset;
+            let bg = if selected {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+            } else {
+                surface_el
+            };
+            let bdr = if selected {
+                Color { a: 0.55, ..p.accent }
+            } else {
+                border
+            };
+            let dot = if selected { "●" } else { "○" };
+            let dot_col = if selected { p.accent } else { p.text_muted };
+
+            let card_btn = button(
+                row![
+                    text(dot).size(12).color(dot_col),
+                    column![
+                        text(preset.label()).size(13).color(p.text_primary),
+                        text(preset.description()).size(11).color(p.text_secondary),
+                    ]
+                    .spacing(2),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(Padding::from([10, 14]))
+            .style(move |_, status| button::Style {
+                background: Some(Background::Color(match status {
+                    button::Status::Hovered => Color::from_rgba(1.0, 1.0, 1.0, 0.13),
+                    _ => bg,
+                })),
+                border: Border {
+                    color: bdr,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            })
+            .on_press(Message::SetExportPreset(preset));
+
+            presets_col = presets_col.push(card_btn);
+        }
+
+        let dest_str = self.export_dest.to_string_lossy().to_string();
+        let dest_row = row![
+            container(text(dest_str).size(12).color(p.text_primary))
+                .width(Length::Fill)
+                .padding(Padding::from([7, 10]))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(surface_el)),
+                    border: Border {
+                        color: border,
+                        width: 1.0,
+                        radius: 5.0.into(),
+                    },
+                    ..Default::default()
+                }),
+            self.chrome_button("Choose…", false, Message::ExportChooseDest),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let action_btn: Element<'_, Message> = if self.exporting_now {
+            self.chrome_button("Exporting…", false, Message::CloseExportModal)
+        } else if count_to_export > 0 {
+            self.primary_button(
+                &format!(
+                    "Export {} Photo{}",
+                    count_to_export,
+                    if count_to_export == 1 { "" } else { "s" }
+                ),
+                Message::RunSmartExport,
+            )
+        } else {
+            self.chrome_button("No Photos to Export", false, Message::CloseExportModal)
+        };
+
+        let card = column![
+            row![
+                column![
+                    text("Smart Export").size(20).color(p.text_primary),
+                    text(scope_title).size(12).color(p.text_secondary),
+                ]
+                .spacing(2),
+                space::horizontal(),
+                self.chrome_button("Cancel (Esc)", false, Message::CloseExportModal),
+            ]
+            .align_y(Alignment::Center),
+            self.divider(),
+            text("EXPORT PRESET").size(11).color(p.text_muted),
+            presets_col,
+            self.divider(),
+            text("DESTINATION FOLDER").size(11).color(p.text_muted),
+            dest_row,
+            self.divider(),
+            row![
+                text("Originals are never modified — all non-destructive edits are baked cleanly into exported copies.")
+                    .size(11)
+                    .color(p.text_muted)
+                    .width(Length::Fill),
+                action_btn,
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(14)
+        .padding(Padding::from([24, 28]))
+        .max_width(680.0);
+
         let boxed = container(card).style(move |_| container::Style {
             background: Some(Background::Color(surface)),
             border: Border {
@@ -3027,21 +4114,31 @@ impl OmaphotosApp {
     fn view_top_bar(&self) -> Element<'_, Message> {
         let p = &self.palette;
 
-        let sidebar_btn = self.chrome_button(
-            "Folders (B)",
+        let sidebar_btn = self.icon_tool_button(
+            IconKind::Sidebar,
+            "Folders Sidebar (B)",
             self.app_settings.show_sidebar,
+            false,
             Message::ToggleSidebar,
         );
-        let grid_btn = self.chrome_button(
-            "Grid (G)",
+        let grid_btn = self.icon_tool_button(
+            IconKind::Grid,
+            "Grid View (G)",
             !self.show_settings && !self.import.open && self.view_mode == ViewMode::Grid,
+            false,
             Message::SetViewMode(if self.view_mode == ViewMode::Grid {
                 ViewMode::Photo
             } else {
                 ViewMode::Grid
             }),
         );
-        let import_btn = self.chrome_button("Import (I)", self.import.open, Message::ToggleImport);
+        let import_btn = self.icon_tool_button(
+            IconKind::Import,
+            "Import from Camera / SD Card (I)",
+            self.import.open,
+            false,
+            Message::ToggleImport,
+        );
 
         let center_info: Element<'_, Message> = if let Some(path) = self.files.get(self.current_index)
         {
@@ -3071,18 +4168,18 @@ impl OmaphotosApp {
 
             match meta.flag {
                 CullFlag::Pick => {
-                    status_row = status_row.push(
-                        text("● PICK")
-                            .size(10)
-                            .color(Color::from_rgb8(0x6A, 0xCF, 0x88)),
-                    );
+                    status_row = status_row.push(toolbar_icon(
+                        IconKind::FlagPick,
+                        Color::from_rgb8(0x6A, 0xCF, 0x88),
+                        14.0,
+                    ));
                 }
                 CullFlag::Reject => {
-                    status_row = status_row.push(
-                        text("✕ REJECT")
-                            .size(10)
-                            .color(Color::from_rgb8(0xE0, 0x6C, 0x75)),
-                    );
+                    status_row = status_row.push(toolbar_icon(
+                        IconKind::FlagReject,
+                        Color::from_rgb8(0xE0, 0x6C, 0x75),
+                        14.0,
+                    ));
                 }
                 CullFlag::Unflagged => {}
             }
@@ -3097,7 +4194,13 @@ impl OmaphotosApp {
             text("Omaphotos").size(13).color(p.text_secondary).into()
         };
 
-        let settings_btn = self.chrome_button("Settings", self.show_settings, Message::ToggleSettings);
+        let settings_btn = self.icon_tool_button(
+            IconKind::Settings,
+            "Settings & About (,)",
+            self.show_settings,
+            false,
+            Message::ToggleSettings,
+        );
 
         let right_controls: Element<'_, Message> = if !self.show_settings
             && !self.import.open
@@ -3116,37 +4219,85 @@ impl OmaphotosApp {
 
             row![
                 self.chrome_button(&zoom_label, !self.transform.fit_mode, zoom_msg),
-                self.chrome_button(
-                    "2-Up (V)",
+                self.icon_tool_button(
+                    IconKind::CompareTwoUp,
+                    "2-Up Side-by-Side Compare (V)",
                     self.view_mode == ViewMode::Compare,
-                    Message::ToggleTwoUpCompare
+                    false,
+                    Message::ToggleTwoUpCompare,
                 ),
-                self.chrome_button("Loupe (Z)", self.settings.loupe_enabled, Message::ToggleLoupe),
-                self.chrome_button(
-                    "Split (W)",
+                self.icon_tool_button(
+                    IconKind::Loupe,
+                    "1:1 Physical-Pixel Loupe (Z)",
+                    self.settings.loupe_enabled,
+                    true,
+                    Message::ToggleLoupe,
+                ),
+                self.toolbar_separator(),
+                self.icon_tool_button(
+                    IconKind::FocusPeaking,
+                    "Focus Peaking Overlay (E)",
+                    self.settings.focus_peaking,
+                    true,
+                    Message::ToggleFocusPeaking,
+                ),
+                self.icon_tool_button(
+                    IconKind::Clipping,
+                    "Highlight / Shadow Clipping (L)",
+                    self.settings.clipping_overlay,
+                    true,
+                    Message::ToggleClippingOverlay,
+                ),
+                self.icon_tool_button(
+                    IconKind::SplitWipe,
+                    "Split-Screen A/B Wipe (W)",
                     self.settings.split_wipe,
-                    Message::ToggleSplitWipe
+                    true,
+                    Message::ToggleSplitWipe,
                 ),
-                self.chrome_button(
+                self.icon_tool_button(
+                    IconKind::BaselineCompare,
                     if self.settings.compare_baseline {
-                        "Baseline"
+                        "Showing Baseline (C to exit)"
                     } else {
-                        "Compare (C)"
+                        "Baseline Compare (C)"
                     },
                     self.settings.compare_baseline,
-                    Message::ToggleCompare
+                    true,
+                    Message::ToggleCompare,
                 ),
-                self.chrome_button("Focus (Tab)", false, Message::ToggleImmersion),
-                self.chrome_button("Filmstrip (T)", self.show_filmstrip, Message::ToggleFilmstrip),
-                self.chrome_button("Inspector (R)", self.show_render_lab, Message::ToggleRenderLab),
+                self.toolbar_separator(),
+                self.icon_tool_button(
+                    IconKind::Immersion,
+                    "Focus / Immersion Mode (Tab)",
+                    false,
+                    false,
+                    Message::ToggleImmersion,
+                ),
+                self.icon_tool_button(
+                    IconKind::Filmstrip,
+                    "Filmstrip (T)",
+                    self.show_filmstrip,
+                    false,
+                    Message::ToggleFilmstrip,
+                ),
+                self.icon_tool_button(
+                    IconKind::Inspector,
+                    "Inspector Panel (R)",
+                    self.show_render_lab,
+                    false,
+                    Message::ToggleRenderLab,
+                ),
                 settings_btn,
             ]
-            .spacing(6)
+            .spacing(3)
             .align_y(Alignment::Center)
             .into()
         } else {
             let visible_count = self.filtered_indices().len();
-            let count_label = if self.app_settings.include_subfolders {
+            let count_label = if let Some(scope) = &self.library_scope {
+                format!("{}  ·  {} photos", scope.title(), visible_count)
+            } else if self.app_settings.include_subfolders {
                 format!("{} photos (incl. subfolders)", visible_count)
             } else {
                 format!("{} photos", visible_count)
@@ -3273,9 +4424,53 @@ impl OmaphotosApp {
             shadow: iced::Shadow::default(),
         });
 
+        let sort_options: Vec<String> = GridSort::ALL
+            .iter()
+            .map(|s| s.label().to_string())
+            .collect();
+        let selected_sort_label = self.grid_sort.label().to_string();
+        let sort_picker = pick_list(sort_options.clone(), Some(selected_sort_label), move |chosen| {
+            let idx = sort_options
+                .iter()
+                .position(|s| s == &chosen)
+                .unwrap_or(0);
+            Message::SetGridSort(GridSort::ALL[idx])
+        })
+        .text_size(12)
+        .padding(Padding::from([5, 10]))
+        .style(move |_, status| pick_list::Style {
+            text_color: text_primary,
+            placeholder_color: text_muted,
+            handle_color: text_muted,
+            background: Background::Color(match status {
+                pick_list::Status::Hovered | pick_list::Status::Opened { .. } => {
+                    Color { a: 0.9, ..surface_el }
+                }
+                _ => surface_el,
+            }),
+            border: Border {
+                color: border,
+                width: 1.0,
+                radius: 5.0.into(),
+            },
+        })
+        .menu_style(move |_| iced::overlay::menu::Style {
+            background: Background::Color(surface_el),
+            border: Border {
+                color: border,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            text_color: text_primary,
+            selected_text_color: accent_text,
+            selected_background: Background::Color(accent),
+            shadow: iced::Shadow::default(),
+        });
+
         let mut left_controls = row![
             text("Filter").size(11).color(p.text_muted),
             filter_picker,
+            sort_picker,
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -3628,6 +4823,11 @@ impl OmaphotosApp {
             } else {
                 self.chrome_button("+ Tag Selected (A)", true, Message::StartBatchTagging)
             },
+            if self.copied_edits.is_some() {
+                self.chrome_button("Paste Edits", false, Message::PastePhotoEdits)
+            } else {
+                text("").into()
+            },
             space::horizontal(),
             if let Some(status) = &self.batch_tag_status {
                 text(status).size(12).color(Color::from_rgb8(0x6A, 0xCF, 0x88))
@@ -3783,22 +4983,113 @@ impl OmaphotosApp {
             r.into()
         };
 
-        for idx in visible {
-            let path = &self.files[idx];
-            let ar = self.library.get(path).aspect_ratio();
-            current_row.push((idx, ar));
-            aspect_sum += ar;
-
-            let projected_w =
-                aspect_sum * target_row_h + gap * (current_row.len().saturating_sub(1) as f32);
-            if projected_w >= target_row_width {
-                rows_col = rows_col.push(flush_row(&current_row, false));
-                current_row.clear();
-                aspect_sum = 0.0;
+        let use_date_headers = if self.grid_sort.is_date_sort() {
+            let mut distinct_days: HashSet<Option<String>> = HashSet::new();
+            for &idx in &visible {
+                let d = date_day_key(self.library.get(&self.files[idx]).date_taken.as_deref());
+                distinct_days.insert(d);
+                if distinct_days.len() >= 2 {
+                    break;
+                }
             }
-        }
-        if !current_row.is_empty() {
-            rows_col = rows_col.push(flush_row(&current_row, true));
+            distinct_days.len() >= 2
+        } else {
+            false
+        };
+
+        if use_date_headers {
+            // Group contiguous runs sharing the same calendar day
+            let mut groups: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+            for idx in visible {
+                let day = date_day_key(self.library.get(&self.files[idx]).date_taken.as_deref());
+                if let Some((last_day, list)) = groups.last_mut() {
+                    if *last_day == day {
+                        list.push(idx);
+                        continue;
+                    }
+                }
+                groups.push((day, vec![idx]));
+            }
+
+            let p = &self.palette;
+            let border = p.border;
+            for (g_idx, (day_opt, indices)) in groups.into_iter().enumerate() {
+                let heading = day_opt
+                    .as_deref()
+                    .map(format_day_label)
+                    .unwrap_or_else(|| "Unknown Date".to_string());
+                let count_txt = if indices.len() == 1 {
+                    "1 photo".to_string()
+                } else {
+                    format!("{} photos", indices.len())
+                };
+
+                let hairline = container(text(""))
+                    .width(Length::Fill)
+                    .height(Length::Fixed(1.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(border)),
+                        ..Default::default()
+                    });
+
+                let header = container(
+                    row![
+                        text(heading).size(13).color(p.text_primary),
+                        text("·").size(12).color(p.text_muted),
+                        text(count_txt).size(11).color(p.text_muted),
+                        space::horizontal().width(Length::Fixed(8.0)),
+                        hairline,
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding {
+                    top: if g_idx == 0 { 0.0 } else { 12.0 },
+                    right: 0.0,
+                    bottom: 2.0,
+                    left: 0.0,
+                });
+
+                rows_col = rows_col.push(header);
+
+                for idx in indices {
+                    let path = &self.files[idx];
+                    let ar = self.library.get(path).aspect_ratio();
+                    current_row.push((idx, ar));
+                    aspect_sum += ar;
+
+                    let projected_w = aspect_sum * target_row_h
+                        + gap * (current_row.len().saturating_sub(1) as f32);
+                    if projected_w >= target_row_width {
+                        rows_col = rows_col.push(flush_row(&current_row, false));
+                        current_row.clear();
+                        aspect_sum = 0.0;
+                    }
+                }
+                if !current_row.is_empty() {
+                    rows_col = rows_col.push(flush_row(&current_row, true));
+                    current_row.clear();
+                    aspect_sum = 0.0;
+                }
+            }
+        } else {
+            for idx in visible {
+                let path = &self.files[idx];
+                let ar = self.library.get(path).aspect_ratio();
+                current_row.push((idx, ar));
+                aspect_sum += ar;
+
+                let projected_w =
+                    aspect_sum * target_row_h + gap * (current_row.len().saturating_sub(1) as f32);
+                if projected_w >= target_row_width {
+                    rows_col = rows_col.push(flush_row(&current_row, false));
+                    current_row.clear();
+                    aspect_sum = 0.0;
+                }
+            }
+            if !current_row.is_empty() {
+                rows_col = rows_col.push(flush_row(&current_row, true));
+            }
         }
 
         scrollable(rows_col)
@@ -3853,10 +5144,12 @@ impl OmaphotosApp {
                 .into()
         };
 
+        let is_edited = !meta.edits.is_default();
         let tile_inner: Element<'_, Message> = if is_multi_selected
             || meta.flag != CullFlag::Unflagged
             || meta.rating > 0
             || !meta.tags.is_empty()
+            || is_edited
         {
             let mut badge_row = row![].spacing(6).align_y(Alignment::Center);
             if is_multi_selected {
@@ -3864,20 +5157,23 @@ impl OmaphotosApp {
             }
             match meta.flag {
                 CullFlag::Pick => {
-                    badge_row = badge_row.push(
-                        text("● PICK")
-                            .size(10)
-                            .color(Color::from_rgb8(0x6A, 0xCF, 0x88)),
-                    );
+                    badge_row = badge_row.push(toolbar_icon(
+                        IconKind::FlagPick,
+                        Color::from_rgb8(0x6A, 0xCF, 0x88),
+                        13.0,
+                    ));
                 }
                 CullFlag::Reject => {
-                    badge_row = badge_row.push(
-                        text("✕ REJECT")
-                            .size(10)
-                            .color(Color::from_rgb8(0xE0, 0x6C, 0x75)),
-                    );
+                    badge_row = badge_row.push(toolbar_icon(
+                        IconKind::FlagReject,
+                        Color::from_rgb8(0xE0, 0x6C, 0x75),
+                        13.0,
+                    ));
                 }
                 CullFlag::Unflagged => {}
+            }
+            if is_edited {
+                badge_row = badge_row.push(toolbar_icon(IconKind::EditedBadge, p.accent, 13.0));
             }
             if meta.rating > 0 {
                 badge_row = badge_row.push(
@@ -3985,10 +5281,19 @@ impl OmaphotosApp {
                 .into();
         }
 
+        let active_edits = self
+            .files
+            .get(self.current_index)
+            .map(|path| self.library.get(path).edits)
+            .unwrap_or_default();
+        let show_crop_guides = self.show_render_lab && self.inspector_tab == InspectorTab::Edit;
+
         let canvas_widget = shader(PhotoCanvasProgram {
             slot: 0,
             photo: self.active_photo.clone(),
             settings: self.settings,
+            edits: active_edits,
+            show_crop_guides,
             transform: self.transform,
             bg_color: p.canvas_bg,
             accent_color: p.accent,
@@ -4195,10 +5500,18 @@ impl OmaphotosApp {
         let mut compare_settings = self.settings;
         compare_settings.split_wipe = false;
 
+        let pane_edits = self
+            .files
+            .get(idx)
+            .map(|path| self.library.get(path).edits)
+            .unwrap_or_default();
+
         let canvas_widget = shader(PhotoCanvasProgram {
             slot,
             photo: photo.clone(),
             settings: compare_settings,
+            edits: pane_edits,
+            show_crop_guides: false,
             transform: self.transform,
             bg_color: p.canvas_bg,
             accent_color: p.accent,
@@ -4432,12 +5745,17 @@ impl OmaphotosApp {
                 Message::SetInspectorTab(InspectorTab::Info),
             ),
             self.inspector_choice_button(
-                "Render Lab",
+                "Edit",
+                self.inspector_tab == InspectorTab::Edit,
+                Message::SetInspectorTab(InspectorTab::Edit),
+            ),
+            self.inspector_choice_button(
+                "Render",
                 self.inspector_tab == InspectorTab::RenderLab,
                 Message::SetInspectorTab(InspectorTab::RenderLab),
             ),
         ]
-        .spacing(6)
+        .spacing(5)
         .width(Length::Fill);
 
         let active_filename = self
@@ -4471,6 +5789,7 @@ impl OmaphotosApp {
             .spacing(10)
             .padding(Padding::from([14, 16]))
             .into(),
+            InspectorTab::Edit => self.view_edit_tab(tab_bar, &cur_meta.edits),
             InspectorTab::RenderLab => column![
                 tab_bar,
                 text("RESAMPLING FILTER").size(11).color(p.text_muted),
@@ -4837,6 +6156,157 @@ impl OmaphotosApp {
             .into()
     }
 
+    fn sidebar_count_row_button<'a>(
+        &self,
+        icon: &str,
+        icon_size: f32,
+        icon_color: Color,
+        label: &str,
+        count: usize,
+        active: bool,
+        on_press: Message,
+    ) -> Element<'a, Message> {
+        let bg = if active {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.09)
+        } else {
+            Color::TRANSPARENT
+        };
+        let fg = if active {
+            self.palette.text_primary
+        } else {
+            self.palette.text_secondary
+        };
+        let hover_bg = if active {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.05)
+        };
+        let hover_fg = self.palette.text_primary;
+        let muted = self.palette.text_muted;
+
+        let content = row![
+            text(icon.to_string()).size(icon_size).color(icon_color),
+            text(label.to_string()).size(12).color(fg),
+            space::horizontal(),
+            text(count.to_string())
+                .size(11)
+                .font(iced::Font::MONOSPACE)
+                .color(muted),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        button(content)
+            .width(Length::Fill)
+            .padding(Padding::from([5, 9]))
+            .style(move |_, status| {
+                let (cur_bg, cur_fg) = match status {
+                    button::Status::Hovered => (hover_bg, hover_fg),
+                    _ => (bg, fg),
+                };
+                button::Style {
+                    background: Some(Background::Color(cur_bg)),
+                    text_color: cur_fg,
+                    border: Border {
+                        radius: 5.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            })
+            .on_press(on_press)
+            .into()
+    }
+
+    fn icon_tool_button<'a>(
+        &self,
+        icon: IconKind,
+        tip: &str,
+        active: bool,
+        accent_when_active: bool,
+        on_press: Message,
+    ) -> Element<'a, Message> {
+        let icon_color = if active {
+            if accent_when_active {
+                self.palette.accent
+            } else {
+                self.palette.text_primary
+            }
+        } else {
+            self.palette.text_secondary
+        };
+        let bg = if active {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.11)
+        } else {
+            Color::TRANSPARENT
+        };
+        let hover_bg = if active {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.15)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.07)
+        };
+        let border = if active {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+        } else {
+            Color::TRANSPARENT
+        };
+
+        let btn = button(toolbar_icon(icon, icon_color, 18.0))
+            .padding(Padding::from([5, 6]))
+            .style(move |_, status| {
+                let cur_bg = match status {
+                    button::Status::Hovered => hover_bg,
+                    _ => bg,
+                };
+                button::Style {
+                    background: Some(Background::Color(cur_bg)),
+                    border: Border {
+                        color: border,
+                        width: 1.0,
+                        radius: 5.0.into(),
+                    },
+                    ..Default::default()
+                }
+            })
+            .on_press(on_press);
+
+        let tip_bg = self.palette.surface_elevated;
+        let tip_border = self.palette.border;
+        let tip_fg = self.palette.text_primary;
+        tooltip(
+            btn,
+            container(text(tip.to_string()).size(11).color(tip_fg))
+                .padding(Padding::from([4, 8]))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(tip_bg)),
+                    border: Border {
+                        color: tip_border,
+                        width: 1.0,
+                        radius: 5.0.into(),
+                    },
+                    ..Default::default()
+                }),
+            tooltip::Position::Bottom,
+        )
+        .gap(6)
+        .into()
+    }
+
+    fn toolbar_separator<'a>(&self) -> Element<'a, Message> {
+        let color = self.palette.border;
+        container(
+            container(text(""))
+                .width(Length::Fixed(1.0))
+                .height(Length::Fixed(16.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(color)),
+                    ..Default::default()
+                }),
+        )
+        .padding(Padding::from([0, 4]))
+        .into()
+    }
+
     fn chrome_button<'a>(
         &self,
         label: &str,
@@ -4977,10 +6447,38 @@ impl OmaphotosApp {
             || ex.shutter.is_some()
             || ex.iso.is_some();
 
-        let mut header_block = column![
+        let mut title_row = row![
             text(filename.to_string()).size(13).color(p.text_primary),
         ]
-        .spacing(2);
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        if let Some(raw_ext) = self
+            .files
+            .get(self.current_index)
+            .and_then(|path| paired_raw_ext(path))
+        {
+            let accent = p.accent;
+            let raw_badge = container(
+                text(format!("+{}", raw_ext))
+                    .size(10)
+                    .font(iced::Font::MONOSPACE)
+                    .color(accent),
+            )
+            .padding(Padding::from([1, 5]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color { a: 0.14, ..accent })),
+                border: Border {
+                    color: Color { a: 0.35, ..accent },
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..Default::default()
+            });
+            title_row = title_row.push(raw_badge);
+        }
+
+        let mut header_block = column![title_row].spacing(2);
 
         if let Some(cam) = &ex.camera {
             header_block = header_block.push(text(cam.clone()).size(11).color(p.text_secondary));

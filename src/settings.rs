@@ -6,6 +6,7 @@ use crate::photo_shader::FilterMode;
 #[derive(Debug, Clone)]
 pub struct AppSettings {
     pub xmp_sidecars: bool,
+    pub pair_raw_files: bool,
     pub favorites: Vec<PathBuf>,
     pub last_folder: Option<PathBuf>,
     pub last_tree_root: Option<PathBuf>,
@@ -27,6 +28,7 @@ impl Default for AppSettings {
         }
         Self {
             xmp_sidecars: false,
+            pair_raw_files: true,
             favorites,
             last_folder: None,
             last_tree_root: None,
@@ -63,6 +65,7 @@ impl AppSettings {
             };
             match key {
                 "xmp_sidecars" => cfg.xmp_sidecars = val == "1" || val == "true",
+                "pair_raw_files" => cfg.pair_raw_files = val == "1" || val == "true",
                 "show_sidebar" => cfg.show_sidebar = val == "1" || val == "true",
                 "include_subfolders" => cfg.include_subfolders = val == "1" || val == "true",
                 "default_linear_light" => cfg.default_linear_light = val == "1" || val == "true",
@@ -132,6 +135,10 @@ impl AppSettings {
 
         let mut out = String::from("# omaphotos-settings-v1\n");
         out.push_str(&format!("xmp_sidecars\t{}\n", u8::from(self.xmp_sidecars)));
+        out.push_str(&format!(
+            "pair_raw_files\t{}\n",
+            u8::from(self.pair_raw_files)
+        ));
         out.push_str(&format!("show_sidebar\t{}\n", u8::from(self.show_sidebar)));
         out.push_str(&format!(
             "include_subfolders\t{}\n",

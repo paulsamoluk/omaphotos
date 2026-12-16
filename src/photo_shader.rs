@@ -9,6 +9,26 @@ use iced::wgpu;
 use iced::{Color, Event, Point, Rectangle};
 
 use crate::decoder::DecodedPhoto;
+use crate::library::PhotoEdits;
+
+/// Compose an EXIF orientation (1..=8) with `rotate_steps` (0..=3) 90° clockwise turns.
+pub fn compose_orientation(exif_orientation: u32, rotate_steps: u8) -> u32 {
+    let mut o = exif_orientation.clamp(1, 8);
+    for _ in 0..(rotate_steps % 4) {
+        o = match o {
+            1 => 6,
+            6 => 3,
+            3 => 8,
+            8 => 1,
+            2 => 7,
+            7 => 4,
+            4 => 5,
+            5 => 2,
+            _ => 1,
+        };
+    }
+    o
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FilterMode {
@@ -55,6 +75,8 @@ pub struct RenderSettings {
     pub split_wipe: bool,
     pub split_x: f32,
     pub loupe_enabled: bool,
+    pub focus_peaking: bool,
+    pub clipping_overlay: bool,
 }
 
 impl Default for RenderSettings {
@@ -68,6 +90,8 @@ impl Default for RenderSettings {
             split_wipe: false,
             split_x: 0.5,
             loupe_enabled: false,
+            focus_peaking: false,
+            clipping_overlay: false,
         }
     }
 }
@@ -122,6 +146,8 @@ pub struct PhotoCanvasProgram {
     pub slot: usize,
     pub photo: Option<Arc<DecodedPhoto>>,
     pub settings: RenderSettings,
+    pub edits: PhotoEdits,
+    pub show_crop_guides: bool,
     pub transform: ViewTransform,
     pub bg_color: Color,
     pub accent_color: Color,
@@ -296,6 +322,8 @@ impl shader::Program<CanvasEvent> for PhotoCanvasProgram {
             slot: self.slot.min(1),
             photo: self.photo.clone(),
             settings: self.settings,
+            edits: self.edits,
+            show_crop_guides: self.show_crop_guides,
             transform: self.transform,
             bg_color: self.bg_color,
             accent_color: self.accent_color,
@@ -342,9 +370,17 @@ struct Uniforms {
     orientation: u32,
     bg_color: [f32; 4],
     accent_color: [f32; 4],
+    focus_peaking: u32,
+    clipping_overlay: u32,
+    show_crop_guides: u32,
+    _pad1: u32,
+    edit_tone: [f32; 4],
+    edit_color: [f32; 4],
+    edit_curve: [f32; 4],
+    edit_crop: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<Uniforms>() == 128);
+const _: () = assert!(std::mem::size_of::<Uniforms>() == 208);
 const _: () = assert!(std::mem::size_of::<HorizUniforms>() == 48);
 
 /// Detect the active wgpu hardware adapter & backend for display in Render Lab.
@@ -372,6 +408,7 @@ struct HorizCacheKey {
     target_w: u32,
     filter_mode: FilterMode,
     linear_light: bool,
+    orientation: u32,
 }
 
 #[derive(Debug)]
@@ -379,6 +416,8 @@ pub struct PhotoPrimitive {
     slot: usize,
     photo: Option<Arc<DecodedPhoto>>,
     settings: RenderSettings,
+    edits: PhotoEdits,
+    show_crop_guides: bool,
     transform: ViewTransform,
     bg_color: Color,
     accent_color: Color,
@@ -675,12 +714,19 @@ impl shader::Primitive for PhotoPrimitive {
                 slot.horiz_cache_key = None;
                 rebuild_display_bg = true;
             }
+            let composed_orientation =
+                compose_orientation(photo.orientation, self.edits.rotate_steps);
+            let (disp_w, disp_h) = if self.edits.rotate_steps % 2 == 1 {
+                (photo.height as f32, photo.width as f32)
+            } else {
+                (photo.width as f32, photo.height as f32)
+            };
             (
-                photo.width as f32,
-                photo.height as f32,
+                disp_w,
+                disp_h,
                 photo.raw_width as f32,
                 photo.raw_height as f32,
-                photo.orientation,
+                composed_orientation,
                 Some(photo.id),
             )
         } else {
@@ -697,9 +743,12 @@ impl shader::Primitive for PhotoPrimitive {
         };
 
         // Run Pass-1 horizontal separable filter whenever downscaling with a non-bilinear kernel
+        // (skip Pass-1 when fine horizon straightening is active so 2D resampling handles diagonal rotation cleanly)
+        let straighten_rad = self.edits.straighten_deg.to_radians();
         let want_two_pass = photo_id.is_some()
             && self.settings.filter_mode != FilterMode::Bilinear
-            && effective_zoom < 0.995;
+            && effective_zoom < 0.995
+            && straighten_rad.abs() < 0.0005;
 
         if let (true, Some(pid)) = (want_two_pass, photo_id) {
             let target_w = ((img_w * effective_zoom).round() as u32).clamp(1, img_w as u32);
@@ -709,6 +758,7 @@ impl shader::Primitive for PhotoPrimitive {
                 target_w,
                 filter_mode: self.settings.filter_mode,
                 linear_light: self.settings.linear_light,
+                orientation,
             };
 
             if slot.horiz_cache_key != Some(key) {
@@ -835,6 +885,29 @@ impl shader::Primitive for PhotoPrimitive {
                 self.accent_color.b,
                 1.0,
             ],
+            focus_peaking: u32::from(self.settings.focus_peaking),
+            clipping_overlay: u32::from(self.settings.clipping_overlay),
+            show_crop_guides: u32::from(self.show_crop_guides),
+            _pad1: 0,
+            edit_tone: [
+                self.edits.exposure,
+                self.edits.contrast,
+                self.edits.highlights,
+                self.edits.shadows,
+            ],
+            edit_color: [
+                self.edits.temperature,
+                self.edits.tint,
+                self.edits.saturation,
+                self.edits.vignette,
+            ],
+            edit_curve: [
+                self.edits.curve_shadows,
+                self.edits.curve_midtones,
+                self.edits.curve_highlights,
+                straighten_rad,
+            ],
+            edit_crop: self.edits.normalized_crop_rect(img_w.max(1.0), img_h.max(1.0)),
         };
 
         queue.write_buffer(&slot.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));

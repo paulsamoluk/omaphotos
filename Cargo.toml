@@ -1,6 +1,6 @@
 [package]
 name = "omaphotos"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A photo-centric, high-precision JPEG viewer and library app for Omarchy and beyond."
 

@@ -139,6 +139,31 @@ pub fn is_jpeg(path: &Path) -> bool {
     matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "jpe")
 }
 
+const RAW_EXTENSIONS: &[&str] = &[
+    "RAF", "raf", "NEF", "nef", "ARW", "arw", "CR3", "cr3", "CR2", "cr2", "DNG", "dng", "ORF",
+    "orf", "RW2", "rw2", "PEF", "pef",
+];
+
+/// Find a paired camera RAW file in the same directory sharing the same file stem
+/// (e.g., `DSCF4414.JPG` -> `DSCF4414.RAF`, `DSC_1234.JPG` -> `DSC_1234.NEF`).
+pub fn find_paired_raw(path: &Path) -> Option<PathBuf> {
+    for ext in RAW_EXTENSIONS {
+        let candidate = path.with_extension(ext);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Return uppercase RAW extension label (e.g. `"RAF"`, `"NEF"`) if a paired RAW exists.
+pub fn paired_raw_ext(path: &Path) -> Option<String> {
+    find_paired_raw(path)?
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_uppercase())
+}
+
 pub fn scan_folder_with_options(dir: &Path, include_subfolders: bool) -> Vec<PathBuf> {
     let mut files = Vec::new();
     collect_images_recursive(dir, include_subfolders, 0, &mut files);

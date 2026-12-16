@@ -2,6 +2,7 @@ mod app;
 mod decoder;
 mod export;
 mod histogram;
+mod icons;
 mod import;
 mod library;
 mod photo_shader;
@@ -25,6 +26,6 @@ fn main() -> iced::Result {
     .theme(OmaphotosApp::theme)
     .subscription(OmaphotosApp::subscription)
     .window_size((1360.0, 860.0))
-    .antialiasing(false)
+    .antialiasing(true)
     .run()
 }

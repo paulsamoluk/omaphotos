@@ -35,15 +35,17 @@ pub enum GridFilter {
     All,
     Picks,
     Rated,
+    Edited,
     Unflagged,
     Rejected,
 }
 
 impl GridFilter {
-    pub const ALL: [GridFilter; 5] = [
+    pub const ALL: [GridFilter; 6] = [
         GridFilter::All,
         GridFilter::Picks,
         GridFilter::Rated,
+        GridFilter::Edited,
         GridFilter::Unflagged,
         GridFilter::Rejected,
     ];
@@ -53,9 +55,321 @@ impl GridFilter {
             GridFilter::All => "All",
             GridFilter::Picks => "Picks",
             GridFilter::Rated => "Rated ★",
+            GridFilter::Edited => "Edited",
             GridFilter::Unflagged => "Unflagged",
             GridFilter::Rejected => "Rejected",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GridSort {
+    #[default]
+    DateNewest,
+    DateOldest,
+    Filename,
+    Rating,
+    Camera,
+}
+
+impl GridSort {
+    pub const ALL: [GridSort; 5] = [
+        GridSort::DateNewest,
+        GridSort::DateOldest,
+        GridSort::Filename,
+        GridSort::Rating,
+        GridSort::Camera,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GridSort::DateNewest => "Date: Newest",
+            GridSort::DateOldest => "Date: Oldest",
+            GridSort::Filename => "Filename A–Z",
+            GridSort::Rating => "Rating ★",
+            GridSort::Camera => "Camera",
+        }
+    }
+
+    pub fn is_date_sort(self) -> bool {
+        matches!(self, GridSort::DateNewest | GridSort::DateOldest)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LibraryScope {
+    AllIndexed,
+    Picks,
+    Rated,
+    Tag(String),
+    Month(String), // "YYYY-MM"
+}
+
+impl LibraryScope {
+    pub fn title(&self) -> String {
+        match self {
+            LibraryScope::AllIndexed => "Library · All Photos".to_string(),
+            LibraryScope::Picks => "Library · Picks".to_string(),
+            LibraryScope::Rated => "Library · Rated ★".to_string(),
+            LibraryScope::Tag(t) => format!("Tag · {}", t),
+            LibraryScope::Month(m) => format!("Timeline · {}", format_month_label(m)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CropAspect {
+    #[default]
+    Original,
+    Ratio3x2,
+    Ratio4x5,
+    Ratio16x9,
+    Ratio1x1,
+}
+
+impl CropAspect {
+    pub const ALL: [CropAspect; 5] = [
+        CropAspect::Original,
+        CropAspect::Ratio3x2,
+        CropAspect::Ratio4x5,
+        CropAspect::Ratio16x9,
+        CropAspect::Ratio1x1,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CropAspect::Original => "Orig",
+            CropAspect::Ratio3x2 => "3:2",
+            CropAspect::Ratio4x5 => "4:5",
+            CropAspect::Ratio16x9 => "16:9",
+            CropAspect::Ratio1x1 => "1:1",
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            CropAspect::Original => "orig",
+            CropAspect::Ratio3x2 => "3:2",
+            CropAspect::Ratio4x5 => "4:5",
+            CropAspect::Ratio16x9 => "16:9",
+            CropAspect::Ratio1x1 => "1:1",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Self {
+        match s {
+            "3:2" => CropAspect::Ratio3x2,
+            "4:5" => CropAspect::Ratio4x5,
+            "16:9" => CropAspect::Ratio16x9,
+            "1:1" => CropAspect::Ratio1x1,
+            _ => CropAspect::Original,
+        }
+    }
+
+    /// Target width/height aspect ratio (for portrait photos, flips 3:2/16:9 automatically if needed).
+    pub fn target_ratio(self, img_w: f32, img_h: f32) -> Option<f32> {
+        let is_portrait = img_h > img_w;
+        match self {
+            CropAspect::Original => None,
+            CropAspect::Ratio3x2 => Some(if is_portrait { 2.0 / 3.0 } else { 3.0 / 2.0 }),
+            CropAspect::Ratio4x5 => Some(4.0 / 5.0),
+            CropAspect::Ratio16x9 => Some(if is_portrait { 9.0 / 16.0 } else { 16.0 / 9.0 }),
+            CropAspect::Ratio1x1 => Some(1.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhotoEdits {
+    /// Quarter turns clockwise: 0 = 0°, 1 = 90°, 2 = 180°, 3 = 270°
+    pub rotate_steps: u8,
+    /// Fine horizon straighten in degrees (-15.0 .. +15.0)
+    pub straighten_deg: f32,
+    pub crop_aspect: CropAspect,
+    /// Crop zoom scale (1.0 = full frame, 0.4 = tightly cropped to 40% width/height)
+    pub crop_scale: f32,
+    /// Normalized crop center offset (-0.5 .. +0.5)
+    pub crop_offset_x: f32,
+    pub crop_offset_y: f32,
+    /// Tone
+    pub exposure: f32,   // -2.0 .. +2.0 EV
+    pub contrast: f32,   // -1.0 .. +1.0
+    pub highlights: f32, // -1.0 .. +1.0
+    pub shadows: f32,    // -1.0 .. +1.0
+    /// Color
+    pub temperature: f32, // -1.0 .. +1.0
+    pub tint: f32,        // -1.0 .. +1.0
+    pub saturation: f32,  // -1.0 .. +1.0
+    /// 3-point Tone Curve
+    pub curve_shadows: f32,    // -0.5 .. +0.5
+    pub curve_midtones: f32,   // -0.5 .. +0.5
+    pub curve_highlights: f32, // -0.5 .. +0.5
+    /// Radial Vignette (-1.0 darken .. +1.0 lighten)
+    pub vignette: f32,
+}
+
+impl Default for PhotoEdits {
+    fn default() -> Self {
+        Self {
+            rotate_steps: 0,
+            straighten_deg: 0.0,
+            crop_aspect: CropAspect::Original,
+            crop_scale: 1.0,
+            crop_offset_x: 0.0,
+            crop_offset_y: 0.0,
+            exposure: 0.0,
+            contrast: 0.0,
+            highlights: 0.0,
+            shadows: 0.0,
+            temperature: 0.0,
+            tint: 0.0,
+            saturation: 0.0,
+            curve_shadows: 0.0,
+            curve_midtones: 0.0,
+            curve_highlights: 0.0,
+            vignette: 0.0,
+        }
+    }
+}
+
+impl PhotoEdits {
+    pub fn is_default(&self) -> bool {
+        self.rotate_steps % 4 == 0
+            && self.straighten_deg.abs() < 0.01
+            && self.crop_aspect == CropAspect::Original
+            && (self.crop_scale - 1.0).abs() < 0.005
+            && self.crop_offset_x.abs() < 0.005
+            && self.crop_offset_y.abs() < 0.005
+            && self.exposure.abs() < 0.005
+            && self.contrast.abs() < 0.005
+            && self.highlights.abs() < 0.005
+            && self.shadows.abs() < 0.005
+            && self.temperature.abs() < 0.005
+            && self.tint.abs() < 0.005
+            && self.saturation.abs() < 0.005
+            && self.curve_shadows.abs() < 0.005
+            && self.curve_midtones.abs() < 0.005
+            && self.curve_highlights.abs() < 0.005
+            && self.vignette.abs() < 0.005
+    }
+
+    /// Compute the normalized crop rectangle `[x, y, w, h]` in `0.0..=1.0` image UV space
+    /// for an image with display dimensions `(img_w, img_h)`.
+    pub fn normalized_crop_rect(&self, img_w: f32, img_h: f32) -> [f32; 4] {
+        let img_ar = (img_w / img_h.max(1.0)).max(0.1);
+        let (mut w, mut h) = if let Some(target_ar) = self.crop_aspect.target_ratio(img_w, img_h) {
+            if target_ar > img_ar {
+                // Wider than image -> full width, trimmed height
+                (1.0_f32, (img_ar / target_ar).clamp(0.1, 1.0))
+            } else {
+                // Taller than image -> full height, trimmed width
+                ((target_ar / img_ar).clamp(0.1, 1.0), 1.0_f32)
+            }
+        } else {
+            (1.0_f32, 1.0_f32)
+        };
+
+        let scale = self.crop_scale.clamp(0.35, 1.0);
+        w *= scale;
+        h *= scale;
+
+        let max_dx = ((1.0 - w) * 0.5).max(0.0);
+        let max_dy = ((1.0 - h) * 0.5).max(0.0);
+        let cx = 0.5 + self.crop_offset_x.clamp(-0.5, 0.5) * 2.0 * max_dx;
+        let cy = 0.5 + self.crop_offset_y.clamp(-0.5, 0.5) * 2.0 * max_dy;
+        let x = (cx - w * 0.5).clamp(0.0, 1.0 - w);
+        let y = (cy - h * 0.5).clamp(0.0, 1.0 - h);
+        [x, y, w, h]
+    }
+
+    /// Compact `key=val;...` serialization for `library_index.tsv`.
+    pub fn encode(&self) -> String {
+        if self.is_default() {
+            return String::new();
+        }
+        let mut parts = Vec::new();
+        if self.rotate_steps % 4 != 0 {
+            parts.push(format!("rot={}", self.rotate_steps % 4));
+        }
+        if self.straighten_deg.abs() >= 0.01 {
+            parts.push(format!("str={:.2}", self.straighten_deg));
+        }
+        if self.crop_aspect != CropAspect::Original {
+            parts.push(format!("asp={}", self.crop_aspect.code()));
+        }
+        if (self.crop_scale - 1.0).abs() >= 0.005 {
+            parts.push(format!("csc={:.3}", self.crop_scale));
+        }
+        if self.crop_offset_x.abs() >= 0.005 {
+            parts.push(format!("cox={:.3}", self.crop_offset_x));
+        }
+        if self.crop_offset_y.abs() >= 0.005 {
+            parts.push(format!("coy={:.3}", self.crop_offset_y));
+        }
+        if self.exposure.abs() >= 0.005 {
+            parts.push(format!("exp={:.3}", self.exposure));
+        }
+        if self.contrast.abs() >= 0.005 {
+            parts.push(format!("con={:.3}", self.contrast));
+        }
+        if self.highlights.abs() >= 0.005 {
+            parts.push(format!("hi={:.3}", self.highlights));
+        }
+        if self.shadows.abs() >= 0.005 {
+            parts.push(format!("sh={:.3}", self.shadows));
+        }
+        if self.temperature.abs() >= 0.005 {
+            parts.push(format!("tmp={:.3}", self.temperature));
+        }
+        if self.tint.abs() >= 0.005 {
+            parts.push(format!("tnt={:.3}", self.tint));
+        }
+        if self.saturation.abs() >= 0.005 {
+            parts.push(format!("sat={:.3}", self.saturation));
+        }
+        if self.curve_shadows.abs() >= 0.005 {
+            parts.push(format!("cs={:.3}", self.curve_shadows));
+        }
+        if self.curve_midtones.abs() >= 0.005 {
+            parts.push(format!("cm={:.3}", self.curve_midtones));
+        }
+        if self.curve_highlights.abs() >= 0.005 {
+            parts.push(format!("ch={:.3}", self.curve_highlights));
+        }
+        if self.vignette.abs() >= 0.005 {
+            parts.push(format!("vig={:.3}", self.vignette));
+        }
+        parts.join(";")
+    }
+
+    pub fn decode(s: &str) -> Self {
+        let mut e = Self::default();
+        for pair in s.split(';') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            match k {
+                "rot" => e.rotate_steps = v.parse::<u8>().unwrap_or(0) % 4,
+                "str" => e.straighten_deg = v.parse::<f32>().unwrap_or(0.0).clamp(-15.0, 15.0),
+                "asp" => e.crop_aspect = CropAspect::from_code(v),
+                "csc" => e.crop_scale = v.parse::<f32>().unwrap_or(1.0).clamp(0.35, 1.0),
+                "cox" => e.crop_offset_x = v.parse::<f32>().unwrap_or(0.0).clamp(-0.5, 0.5),
+                "coy" => e.crop_offset_y = v.parse::<f32>().unwrap_or(0.0).clamp(-0.5, 0.5),
+                "exp" => e.exposure = v.parse::<f32>().unwrap_or(0.0).clamp(-2.0, 2.0),
+                "con" => e.contrast = v.parse::<f32>().unwrap_or(0.0).clamp(-1.0, 1.0),
+                "hi" => e.highlights = v.parse::<f32>().unwrap_or(0.0).clamp(-1.0, 1.0),
+                "sh" => e.shadows = v.parse::<f32>().unwrap_or(0.0).clamp(-1.0, 1.0),
+                "tmp" => e.temperature = v.parse::<f32>().unwrap_or(0.0).clamp(-1.0, 1.0),
+                "tnt" => e.tint = v.parse::<f32>().unwrap_or(0.0).clamp(-1.0, 1.0),
+                "sat" => e.saturation = v.parse::<f32>().unwrap_or(0.0).clamp(-1.0, 1.0),
+                "cs" => e.curve_shadows = v.parse::<f32>().unwrap_or(0.0).clamp(-0.5, 0.5),
+                "cm" => e.curve_midtones = v.parse::<f32>().unwrap_or(0.0).clamp(-0.5, 0.5),
+                "ch" => e.curve_highlights = v.parse::<f32>().unwrap_or(0.0).clamp(-0.5, 0.5),
+                "vig" => e.vignette = v.parse::<f32>().unwrap_or(0.0).clamp(-1.0, 1.0),
+                _ => {}
+            }
+        }
+        e
     }
 }
 
@@ -68,6 +382,7 @@ pub struct PhotoMeta {
     pub camera: Option<String>,
     pub date_taken: Option<String>,
     pub tags: Vec<String>,
+    pub edits: PhotoEdits,
 }
 
 impl PhotoMeta {
@@ -91,6 +406,7 @@ impl PhotoMeta {
             GridFilter::All => true,
             GridFilter::Picks => self.flag == CullFlag::Pick,
             GridFilter::Rated => self.rating > 0,
+            GridFilter::Edited => !self.edits.is_default(),
             GridFilter::Unflagged => self.flag == CullFlag::Unflagged,
             GridFilter::Rejected => self.flag == CullFlag::Reject,
         };
@@ -174,6 +490,11 @@ impl LibraryIndex {
                 } else {
                     Vec::new()
                 };
+                let edits = if cols.len() >= 9 && !cols[8].is_empty() {
+                    PhotoEdits::decode(&unescape_field(cols[8]))
+                } else {
+                    PhotoEdits::default()
+                };
                 entries.insert(
                     path,
                     PhotoMeta {
@@ -184,6 +505,7 @@ impl LibraryIndex {
                         camera,
                         date_taken,
                         tags,
+                        edits,
                     },
                 );
             }
@@ -212,6 +534,14 @@ impl LibraryIndex {
         let entry = self.entries.entry(path.to_path_buf()).or_default();
         if entry.rating != clamped {
             entry.rating = clamped;
+            self.save();
+        }
+    }
+
+    pub fn set_edits(&mut self, path: &Path, edits: PhotoEdits) {
+        let entry = self.entries.entry(path.to_path_buf()).or_default();
+        if entry.edits != edits {
+            entry.edits = edits;
             self.save();
         }
     }
@@ -425,8 +755,9 @@ impl LibraryIndex {
                 .map(escape_field)
                 .unwrap_or_default();
             let tags_joined = escape_field(&meta.tags.join(","));
+            let edits_encoded = escape_field(&meta.edits.encode());
             out.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 p_str,
                 meta.flag.to_code(),
                 meta.rating,
@@ -434,7 +765,8 @@ impl LibraryIndex {
                 meta.height,
                 cam,
                 date,
-                tags_joined
+                tags_joined,
+                edits_encoded
             ));
         }
 
@@ -443,6 +775,145 @@ impl LibraryIndex {
             let _ = fs::rename(&tmp, &self.index_path);
         }
     }
+
+    pub fn total_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn picks_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|m| m.flag == CullFlag::Pick)
+            .count()
+    }
+
+    pub fn rated_count(&self) -> usize {
+        self.entries.values().filter(|m| m.rating > 0).count()
+    }
+
+    /// Return all `(YYYY-MM, count)` buckets present in the library index, sorted newest first.
+    pub fn timeline_months(&self) -> Vec<(String, usize)> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for meta in self.entries.values() {
+            if let Some(m) = date_month_key(meta.date_taken.as_deref()) {
+                *counts.entry(m).or_insert(0) += 1;
+            }
+        }
+        let mut list: Vec<(String, usize)> = counts.into_iter().collect();
+        list.sort_by(|a, b| b.0.cmp(&a.0));
+        list
+    }
+
+    /// Return all indexed photo paths matching a cross-folder LibraryScope that still exist on disk.
+    pub fn query_scope(&self, scope: &LibraryScope) -> Vec<PathBuf> {
+        let mut results: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .filter(|(path, meta)| {
+                let matches = match scope {
+                    LibraryScope::AllIndexed => true,
+                    LibraryScope::Picks => meta.flag == CullFlag::Pick,
+                    LibraryScope::Rated => meta.rating > 0,
+                    LibraryScope::Tag(tag) => {
+                        let tl = tag.to_ascii_lowercase();
+                        meta.tags.iter().any(|t| t.to_ascii_lowercase() == tl)
+                    }
+                    LibraryScope::Month(ym) => {
+                        date_month_key(meta.date_taken.as_deref()).as_deref() == Some(ym.as_str())
+                    }
+                };
+                matches && path.exists()
+            })
+            .map(|(p, _)| p.clone())
+            .collect();
+
+        results.sort_by(|a, b| {
+            let a_key = a.to_string_lossy().to_ascii_lowercase();
+            let b_key = b.to_string_lossy().to_ascii_lowercase();
+            a_key.cmp(&b_key)
+        });
+        results
+    }
+}
+
+/// Extract normalized `"YYYY-MM-DD"` calendar day key from an EXIF date string
+/// (e.g. `"2026:05:25 07:08:17"` -> `Some("2026-05-25")`).
+pub fn date_day_key(date_taken: Option<&str>) -> Option<String> {
+    let raw = date_taken?.trim();
+    if raw.len() < 10 {
+        return None;
+    }
+    let prefix = &raw[..10];
+    let bytes = prefix.as_bytes();
+    if bytes.len() == 10
+        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        && (bytes[4] == b':' || bytes[4] == b'-')
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && (bytes[7] == b':' || bytes[7] == b'-')
+        && bytes[8..10].iter().all(|b| b.is_ascii_digit())
+    {
+        Some(format!("{}-{}-{}", &prefix[0..4], &prefix[5..7], &prefix[8..10]))
+    } else {
+        None
+    }
+}
+
+/// Extract `"YYYY-MM"` month key from an EXIF date string.
+pub fn date_month_key(date_taken: Option<&str>) -> Option<String> {
+    let day = date_day_key(date_taken)?;
+    Some(day[..7].to_string())
+}
+
+/// Extract sortable timestamp key `"YYYY-MM-DD HH:MM:SS"` from an EXIF date string.
+pub fn date_sort_key(date_taken: Option<&str>) -> Option<String> {
+    let raw = date_taken?.trim();
+    let day = date_day_key(Some(raw))?;
+    if raw.len() >= 19 {
+        Some(format!("{} {}", day, &raw[11..19]))
+    } else {
+        Some(format!("{} 00:00:00", day))
+    }
+}
+
+fn month_name(mm: &str) -> &'static str {
+    match mm {
+        "01" => "January",
+        "02" => "February",
+        "03" => "March",
+        "04" => "April",
+        "05" => "May",
+        "06" => "June",
+        "07" => "July",
+        "08" => "August",
+        "09" => "September",
+        "10" => "October",
+        "11" => "November",
+        "12" => "December",
+        _ => "Unknown",
+    }
+}
+
+/// Format `"2026-05-25"` -> `"May 25, 2026"`.
+pub fn format_day_label(day_key: &str) -> String {
+    if day_key.len() == 10 {
+        let year = &day_key[0..4];
+        let month = month_name(&day_key[5..7]);
+        let day: u32 = day_key[8..10].parse().unwrap_or(0);
+        if day > 0 {
+            return format!("{} {}, {}", month, day, year);
+        }
+    }
+    day_key.to_string()
+}
+
+/// Format `"2026-05"` -> `"May 2026"`.
+pub fn format_month_label(month_key: &str) -> String {
+    if month_key.len() == 7 {
+        let year = &month_key[0..4];
+        let month = month_name(&month_key[5..7]);
+        return format!("{} {}", month, year);
+    }
+    month_key.to_string()
 }
 
 pub fn thumb_cache_path(photo_path: &Path, target_height: u32) -> Option<PathBuf> {
