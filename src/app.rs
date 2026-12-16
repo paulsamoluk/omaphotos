@@ -50,6 +50,12 @@ pub enum InspectorTab {
     RenderLab,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    About,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     OpenFolderDialog,
@@ -117,6 +123,7 @@ pub enum Message {
     ToggleImmersion,
     ToggleRenderLab,
     SetInspectorTab(InspectorTab),
+    SetSettingsTab(SettingsTab),
     ToggleFilmstrip,
     FilmstripHover(bool),
     FilmstripWheel(f32),
@@ -252,6 +259,7 @@ pub struct OmaphotosApp {
     filmstrip_id: iced::widget::Id,
     filmstrip_hovered: bool,
     show_settings: bool,
+    settings_tab: SettingsTab,
     settings_status: Option<String>,
 
     editing_tags: bool,
@@ -333,6 +341,7 @@ impl OmaphotosApp {
             filmstrip_id: iced::widget::Id::new("omaphotos_filmstrip"),
             filmstrip_hovered: false,
             show_settings: false,
+            settings_tab: SettingsTab::General,
             settings_status: None,
             editing_tags: false,
             tag_input: String::new(),
@@ -1489,6 +1498,9 @@ impl OmaphotosApp {
             Message::SetInspectorTab(tab) => {
                 self.inspector_tab = tab;
             }
+            Message::SetSettingsTab(tab) => {
+                self.settings_tab = tab;
+            }
             Message::ToggleFilmstrip => {
                 self.show_filmstrip = !self.show_filmstrip;
                 self.immersion_mode = false;
@@ -2484,33 +2496,130 @@ impl OmaphotosApp {
         };
 
         let cfg_path = settings_path().to_string_lossy().to_string();
+        let version_str = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let surface_el = p.surface_elevated;
+        let border = p.border;
+        let accent = p.accent;
 
-        let card = column![
-            row![
-                text("Settings").size(20).color(p.text_primary),
-                space::horizontal(),
-                self.primary_button("Done (Esc)", Message::ToggleSettings),
-            ]
-            .align_y(Alignment::Center),
-            self.divider(),
-            text("METADATA & SIDECARS").size(11).color(p.text_muted),
-            xmp_toggle,
-            sync_row,
-            self.divider(),
-            text("RENDERING DEFAULTS").size(11).color(p.text_muted),
-            render_defaults_row,
-            self.divider(),
-            text("STORAGE").size(11).color(p.text_muted),
-            self.diag_row("Settings File", &cfg_path),
-            self.diag_row("Favorites Saved", &format!("{} folder(s)", self.app_settings.favorites.len())),
-            status_el,
+        let tab_bar = row![
+            self.chrome_button(
+                "General",
+                self.settings_tab == SettingsTab::General,
+                Message::SetSettingsTab(SettingsTab::General),
+            ),
+            self.chrome_button(
+                "About",
+                self.settings_tab == SettingsTab::About,
+                Message::SetSettingsTab(SettingsTab::About),
+            ),
         ]
-        .spacing(14)
-        .padding(Padding::from([24, 28]))
-        .max_width(720.0);
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let header_row = row![
+            text(match self.settings_tab {
+                SettingsTab::General => "Settings",
+                SettingsTab::About => "About Omaphotos",
+            })
+            .size(20)
+            .color(p.text_primary),
+            space::horizontal().width(Length::Fixed(16.0)),
+            tab_bar,
+            space::horizontal(),
+            self.primary_button("Done (Esc)", Message::ToggleSettings),
+        ]
+        .align_y(Alignment::Center);
+
+        let body: Element<'_, Message> = match self.settings_tab {
+            SettingsTab::General => column![
+                text("METADATA & SIDECARS").size(11).color(p.text_muted),
+                xmp_toggle,
+                sync_row,
+                self.divider(),
+                text("RENDERING DEFAULTS").size(11).color(p.text_muted),
+                render_defaults_row,
+                self.divider(),
+                text("STORAGE").size(11).color(p.text_muted),
+                self.diag_row("Settings File", &cfg_path),
+                self.diag_row(
+                    "Favorites Saved",
+                    &format!("{} folder(s)", self.app_settings.favorites.len())
+                ),
+                status_el,
+            ]
+            .spacing(14)
+            .into(),
+            SettingsTab::About => {
+                let version_pill = container(
+                    text(version_str.clone())
+                        .size(12)
+                        .font(iced::Font::MONOSPACE)
+                        .color(accent),
+                )
+                .padding(Padding::from([3, 9]))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color { a: 0.14, ..accent })),
+                    border: Border {
+                        color: Color { a: 0.35, ..accent },
+                        width: 1.0,
+                        radius: 10.0.into(),
+                    },
+                    ..Default::default()
+                });
+
+                let hero_card = container(
+                    column![
+                        row![
+                            text("Omaphotos").size(22).color(p.text_primary),
+                            version_pill,
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                        text("A fast, photo-centric JPEG viewer, culler, tagger, and SD card importer built in Rust + wgpu with 2-pass linear-light GPU resampling.")
+                            .size(12)
+                            .color(p.text_secondary),
+                    ]
+                    .spacing(8),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([16, 18]))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(surface_el)),
+                    border: Border {
+                        color: border,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..Default::default()
+                });
+
+                let platform = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
+
+                column![
+                    hero_card,
+                    self.divider(),
+                    text("SYSTEM & ENGINE").size(11).color(p.text_muted),
+                    self.diag_row("Version", &version_str),
+                    self.diag_row("Rendering Engine", "Iced 0.14 + wgpu (2-Pass Rgba16Float)"),
+                    self.diag_row("GPU Adapter", &self.gpu_info),
+                    self.diag_row("Platform", &platform),
+                    self.diag_row("Color Pipeline", "zune-jpeg SIMD + qcms ICC + Linear-Light"),
+                    self.divider(),
+                    text("PROJECT").size(11).color(p.text_muted),
+                    self.diag_row("Repository", "github.com/paulsamoluk/omaphotos"),
+                    self.diag_row("Settings File", &cfg_path),
+                ]
+                .spacing(12)
+                .into()
+            }
+        };
+
+        let card = column![header_row, self.divider(), body]
+            .spacing(14)
+            .padding(Padding::from([24, 28]))
+            .max_width(720.0);
 
         let surface = p.surface;
-        let border = p.border;
         let boxed = container(card).style(move |_| container::Style {
             background: Some(Background::Color(surface)),
             border: Border {
