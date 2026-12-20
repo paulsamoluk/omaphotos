@@ -21,7 +21,7 @@ Most desktop image viewers downscale high-resolution camera JPEGs using quick sR
 - **GPU Focus Peaking (`E`) & Highlight/Shadow Clipping (`L`):** Real-time sensor-resolution sharpness peaking and blown-highlight / crushed-shadow "blinkies" across Photo View, 2-Up Compare, and 1:1 Loupe.
 - **1:1 Physical-Pixel Loupe (`Z`), Split-Screen A/B Wipe (`W`) & Baseline Compare (`C`):** Inspect sensor pixels and A/B compare your edits or rendering pipeline against the untouched original.
 - **Non-Destructive Edit Studio (`Edit` tab):** Real-time 120fps GPU adjustments — 90° Rotate (`[` / `]`), Crop & Aspect Presets (`3:2`, `4:5`, `16:9`, `1:1`), Straighten with rule-of-thirds guides, Exposure, Contrast, Highlights, Shadows, Temperature, Tint, Saturation, directly draggable 3-point Tone Curve, Vignette, Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z`), and Copy/Paste Edits (`Ctrl+Shift+C` / `Ctrl+Shift+V`) including Grid batch sync. Double-click any slider or curve to reset.
-- **Focus / Immersion Mode (`Tab` / `H`):** Hides all chrome for an edge-to-edge darkroom view.
+- **Focus Mode (`Tab` / `H`) & Fullscreen Immersive View (`F11` / `Shift+F`):** Hide side panels inside the window with `Tab` / `H`, or go true OS fullscreen on a pure black darkroom canvas with an auto-hiding floating HUD using `F11` / `Shift+F` (`Esc` exits).
 - **Live RGB + Luminance Histogram & Exposure Card:** Displays camera, lens, focal length (with 35mm equivalent), aperture (`ƒ/`), shutter, ISO, exposure bias, white balance, metering, and paired RAW badges (`+RAF`, `+NEF`, `+DNG`, etc.).
 
 ### Cross-Folder Library, Culling, Smart Export & SD Card Import
@@ -98,7 +98,8 @@ You can also pass a folder or image path directly:
 | `[` / `]` | Rotate **90° CCW / CW** (non-destructive) |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | **Undo / Redo** edits |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | **Copy / Paste Edits** (single photo or Grid batch) |
-| `Tab` / `H` | Toggle **Focus / Immersion Mode** (`Esc` exits) |
+| `Tab` / `H` | Toggle **Focus Mode** — hide panels inside window (`Esc` exits) |
+| `F11` / `Shift+F` | Toggle **Fullscreen Immersive View** — true OS fullscreen (`Esc` exits) |
 | `F` / `0` | Fit to window |
 | `1` / `2` | `100%` (1:1 physical pixels) / `200%` |
 | `P` / `X` / `U` | **Pick** / **Reject** / **Unflag** |

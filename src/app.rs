@@ -7,10 +7,12 @@ use std::time::{Duration, Instant};
 use iced::event;
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::mouse;
+use iced::time;
 use iced::widget::{
     button, canvas, column, container, image as iced_image, mouse_area, operation, pick_list,
-    responsive, row, scrollable, shader, slider, space, text, text_input, toggler, tooltip,
+    responsive, row, scrollable, shader, slider, space, stack, text, text_input, toggler, tooltip,
 };
+use iced::window;
 use iced::{Alignment, Background, Border, Color, Element, Event, Length, Padding, Subscription, Task};
 
 use crate::decoder::{
@@ -131,6 +133,10 @@ pub enum Message {
     ToggleClippingOverlay,
     SetPairRawFiles(bool),
     ToggleImmersion,
+    ToggleFullscreen,
+    ExitFullscreen,
+    FullscreenMouseMoved,
+    FullscreenHudTick,
     ToggleRenderLab,
     SetInspectorTab(InspectorTab),
     SetSettingsTab(SettingsTab),
@@ -308,6 +314,9 @@ pub struct OmaphotosApp {
     batch_tag_status: Option<String>,
 
     immersion_mode: bool,
+    fullscreen_mode: bool,
+    fullscreen_prev_view: Option<ViewMode>,
+    fullscreen_hud_until: Option<Instant>,
     show_render_lab: bool,
     inspector_tab: InspectorTab,
     show_filmstrip: bool,
@@ -405,6 +414,9 @@ impl OmaphotosApp {
             batch_tag_input_id: iced::widget::Id::new("omaphotos_batch_tag_input"),
             batch_tag_status: None,
             immersion_mode: false,
+            fullscreen_mode: false,
+            fullscreen_prev_view: None,
+            fullscreen_hud_until: None,
             show_render_lab: true,
             inspector_tab: InspectorTab::Info,
             show_filmstrip: true,
@@ -492,12 +504,14 @@ impl OmaphotosApp {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
+        let mut subs = Vec::with_capacity(3);
+
         let kb = event::listen_with(|ev, status, _window| match ev {
             Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                 // Only fire global shortcuts when no text_input captured the key,
                 // except Escape which always dismisses active text inputs / overlays.
                 if status == event::Status::Ignored
-                    || matches!(key.as_ref(), Key::Named(Named::Escape))
+                    || matches!(key.as_ref(), Key::Named(Named::Escape) | Key::Named(Named::F11))
                 {
                     Some(Message::KeyPressed(key, modifiers))
                 } else {
@@ -509,6 +523,7 @@ impl OmaphotosApp {
             }
             _ => None,
         });
+        subs.push(kb);
 
         if self.filmstrip_hovered {
             let wheel = event::listen_with(|ev, _status, _window| match ev {
@@ -525,9 +540,63 @@ impl OmaphotosApp {
                 }
                 _ => None,
             });
-            Subscription::batch([kb, wheel])
+            subs.push(wheel);
+        }
+
+        if self.fullscreen_mode {
+            let fs_mouse = event::listen_with(|ev, _status, _window| match ev {
+                Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                    Some(Message::FullscreenMouseMoved)
+                }
+                _ => None,
+            });
+            subs.push(fs_mouse);
+
+            if self.fullscreen_hud_until.is_some() {
+                subs.push(time::every(Duration::from_millis(400)).map(|_| Message::FullscreenHudTick));
+            }
+        }
+
+        Subscription::batch(subs)
+    }
+
+    fn set_fullscreen(&mut self, enable: bool) -> Task<Message> {
+        if enable {
+            if self.files.is_empty() {
+                return Task::none();
+            }
+
+            let mut load_task = Task::none();
+            if self.view_mode == ViewMode::Grid {
+                self.fullscreen_prev_view = Some(ViewMode::Grid);
+                self.view_mode = ViewMode::Photo;
+                load_task = self.load_current_and_neighbors();
+            } else if !self.fullscreen_mode {
+                self.fullscreen_prev_view = None;
+            }
+
+            self.show_settings = false;
+            self.import.open = false;
+            self.export_modal_open = false;
+            self.editing_tags = false;
+            self.editing_search = false;
+            self.editing_batch_tags = false;
+            self.fullscreen_mode = true;
+            self.fullscreen_hud_until = Some(Instant::now() + Duration::from_millis(2500));
+
+            let win_task = window::oldest()
+                .and_then(|id| window::set_mode(id, window::Mode::Fullscreen));
+            Task::batch([load_task, win_task])
         } else {
-            kb
+            if !self.fullscreen_mode {
+                return Task::none();
+            }
+            self.fullscreen_mode = false;
+            self.fullscreen_hud_until = None;
+            if let Some(prev) = self.fullscreen_prev_view.take() {
+                self.view_mode = prev;
+            }
+            window::oldest().and_then(|id| window::set_mode(id, window::Mode::Windowed))
         }
     }
 
@@ -926,23 +995,25 @@ impl OmaphotosApp {
             }
             Message::FolderSelected(Some(dir)) | Message::NavigateFolder(dir) => {
                 if dir.is_dir() {
+                    let fs_task = self.set_fullscreen(false);
                     self.view_mode = ViewMode::Grid;
                     self.show_settings = false;
                     self.import.open = false;
                     self.immersion_mode = false;
                     let files = scan_folder_with_options(&dir, self.app_settings.include_subfolders);
-                    return self.open_folder_with_index(dir, files, 0, true);
+                    return Task::batch([fs_task, self.open_folder_with_index(dir, files, 0, true)]);
                 }
             }
             Message::FolderSelected(None) => {}
             Message::SelectTreeFolder(dir) => {
                 if dir.is_dir() {
+                    let fs_task = self.set_fullscreen(false);
                     self.view_mode = ViewMode::Grid;
                     self.show_settings = false;
                     self.import.open = false;
                     self.immersion_mode = false;
                     let files = scan_folder_with_options(&dir, self.app_settings.include_subfolders);
-                    return self.open_folder_with_index(dir, files, 0, false);
+                    return Task::batch([fs_task, self.open_folder_with_index(dir, files, 0, false)]);
                 }
             }
             Message::ToggleTreeExpand(dir) => {
@@ -998,6 +1069,7 @@ impl OmaphotosApp {
                 self.app_settings.show_sidebar = !self.app_settings.show_sidebar;
                 self.app_settings.save();
                 self.immersion_mode = false;
+                return self.set_fullscreen(false);
             }
             Message::ToggleSettings => {
                 self.show_settings = !self.show_settings;
@@ -1005,6 +1077,7 @@ impl OmaphotosApp {
                 if self.show_settings {
                     self.immersion_mode = false;
                     self.import.open = false;
+                    return self.set_fullscreen(false);
                 }
             }
             Message::ToggleImport => {
@@ -1024,6 +1097,7 @@ impl OmaphotosApp {
                             self.import.dest_base = cur.clone();
                         }
                     }
+                    return self.set_fullscreen(false);
                 }
             }
             Message::ImportPickSourceDialog => {
@@ -1334,6 +1408,8 @@ impl OmaphotosApp {
                 self.import.open = false;
                 if mode == ViewMode::Grid {
                     self.immersion_mode = false;
+                    self.fullscreen_prev_view = None;
+                    return self.set_fullscreen(false);
                 } else {
                     return self.load_current_and_neighbors();
                 }
@@ -1690,13 +1766,41 @@ impl OmaphotosApp {
                 });
             }
             Message::ToggleImmersion => {
-                if self.view_mode == ViewMode::Photo {
+                if !self.fullscreen_mode && self.view_mode == ViewMode::Photo {
                     self.immersion_mode = !self.immersion_mode;
+                }
+            }
+            Message::ToggleFullscreen => {
+                return self.set_fullscreen(!self.fullscreen_mode);
+            }
+            Message::ExitFullscreen => {
+                return self.set_fullscreen(false);
+            }
+            Message::FullscreenMouseMoved => {
+                if self.fullscreen_mode {
+                    let now = Instant::now();
+                    let next_until = now + Duration::from_millis(2500);
+                    // Avoid churning state on every pixel of motion if deadline is already fresh
+                    let should_refresh = self
+                        .fullscreen_hud_until
+                        .map(|u| u.saturating_duration_since(now) < Duration::from_millis(2000))
+                        .unwrap_or(true);
+                    if should_refresh {
+                        self.fullscreen_hud_until = Some(next_until);
+                    }
+                }
+            }
+            Message::FullscreenHudTick => {
+                if let Some(until) = self.fullscreen_hud_until {
+                    if Instant::now() >= until {
+                        self.fullscreen_hud_until = None;
+                    }
                 }
             }
             Message::ToggleRenderLab => {
                 self.show_render_lab = !self.show_render_lab;
                 self.immersion_mode = false;
+                return self.set_fullscreen(false);
             }
             Message::SetInspectorTab(tab) => {
                 self.inspector_tab = tab;
@@ -1710,6 +1814,7 @@ impl OmaphotosApp {
                 if !self.show_filmstrip {
                     self.filmstrip_hovered = false;
                 }
+                return self.set_fullscreen(false);
             }
             Message::FilmstripHover(hovered) => {
                 self.filmstrip_hovered = hovered;
@@ -1741,6 +1846,10 @@ impl OmaphotosApp {
                 if let Some(path) = self.files.get(self.current_index).cloned() {
                     self.library.set_flag(&path, flag);
                     self.maybe_write_xmp(&path);
+                    if self.fullscreen_mode {
+                        self.fullscreen_hud_until =
+                            Some(Instant::now() + Duration::from_millis(1800));
+                    }
                 }
             }
             Message::SetCullFlagAt(idx, flag) => {
@@ -1803,6 +1912,10 @@ impl OmaphotosApp {
                     let next = if cur == stars { 0 } else { stars };
                     self.library.set_rating(&path, next);
                     self.maybe_write_xmp(&path);
+                    if self.fullscreen_mode {
+                        self.fullscreen_hud_until =
+                            Some(Instant::now() + Duration::from_millis(1800));
+                    }
                 }
             }
             Message::StartTagEditing => {
@@ -1810,7 +1923,8 @@ impl OmaphotosApp {
                 self.show_render_lab = true;
                 self.inspector_tab = InspectorTab::Info;
                 self.immersion_mode = false;
-                return operation::focus(self.tag_input_id.clone());
+                let fs_task = self.set_fullscreen(false);
+                return Task::batch([fs_task, operation::focus(self.tag_input_id.clone())]);
             }
             Message::StopTagEditing => {
                 self.editing_tags = false;
@@ -2382,6 +2496,9 @@ impl OmaphotosApp {
                         "x" => return self.update(Message::SetCullFlag(CullFlag::Reject)),
                         "u" => return self.update(Message::SetCullFlag(CullFlag::Unflagged)),
                         "f" => {
+                            if modifiers.shift() {
+                                return self.update(Message::ToggleFullscreen);
+                            }
                             self.transform = ViewTransform::default();
                             return Task::none();
                         }
@@ -2438,11 +2555,16 @@ impl OmaphotosApp {
                 }
 
                 match key.as_ref() {
+                    Key::Named(Named::F11) => {
+                        return self.update(Message::ToggleFullscreen);
+                    }
                     Key::Named(Named::Tab) => {
                         return self.update(Message::ToggleImmersion);
                     }
                     Key::Named(Named::Escape) => {
-                        if !self.grid_selected.is_empty() && self.view_mode == ViewMode::Grid {
+                        if self.fullscreen_mode {
+                            return self.set_fullscreen(false);
+                        } else if !self.grid_selected.is_empty() && self.view_mode == ViewMode::Grid {
                             self.grid_selected.clear();
                             self.batch_tag_status = None;
                         } else if self.show_settings {
@@ -2484,7 +2606,14 @@ impl OmaphotosApp {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let content: Element<'_, Message> = if self.immersion_mode
+        let is_fullscreen_stage = self.fullscreen_mode
+            && !self.show_settings
+            && !self.import.open
+            && !self.export_modal_open;
+
+        let content: Element<'_, Message> = if is_fullscreen_stage {
+            self.view_fullscreen_stage()
+        } else if self.immersion_mode
             && self.view_mode == ViewMode::Photo
             && !self.show_settings
             && !self.import.open
@@ -2541,7 +2670,11 @@ impl OmaphotosApp {
             root.into()
         };
 
-        let bg = self.palette.canvas_bg;
+        let bg = if is_fullscreen_stage {
+            Color::BLACK
+        } else {
+            self.palette.canvas_bg
+        };
         container(content)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -4269,10 +4402,17 @@ impl OmaphotosApp {
                 self.toolbar_separator(),
                 self.icon_tool_button(
                     IconKind::Immersion,
-                    "Focus / Immersion Mode (Tab)",
+                    "Focus Mode — Hide Panels (Tab)",
                     false,
                     false,
                     Message::ToggleImmersion,
+                ),
+                self.icon_tool_button(
+                    IconKind::Fullscreen,
+                    "Fullscreen Immersive View (F11 / Shift+F)",
+                    self.fullscreen_mode,
+                    false,
+                    Message::ToggleFullscreen,
                 ),
                 self.icon_tool_button(
                     IconKind::Filmstrip,
@@ -4302,13 +4442,19 @@ impl OmaphotosApp {
             } else {
                 format!("{} photos", visible_count)
             };
-            row![
-                text(count_label).size(12).color(p.text_secondary),
-                settings_btn,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into()
+            let mut right_row = row![text(count_label).size(12).color(p.text_secondary)]
+                .spacing(6)
+                .align_y(Alignment::Center);
+            if !self.files.is_empty() && !self.show_settings && !self.import.open {
+                right_row = right_row.push(self.icon_tool_button(
+                    IconKind::Fullscreen,
+                    "Fullscreen Immersive View (F11 / Shift+F)",
+                    self.fullscreen_mode,
+                    false,
+                    Message::ToggleFullscreen,
+                ));
+            }
+            right_row.push(settings_btn).into()
         };
 
         let bar = row![
@@ -5227,6 +5373,205 @@ impl OmaphotosApp {
             .into()
     }
 
+    fn view_fullscreen_stage(&self) -> Element<'_, Message> {
+        let stage: Element<'_, Message> = if self.view_mode == ViewMode::Compare {
+            self.view_compare_stage()
+        } else {
+            self.view_photo_stage()
+        };
+
+        if self.fullscreen_hud_until.is_none() {
+            return stage;
+        }
+
+        let p = &self.palette;
+        let glass_bg = Color::from_rgba(0.06, 0.06, 0.08, 0.78);
+        let glass_hover = Color::from_rgba(0.14, 0.15, 0.19, 0.88);
+        let glass_border = Color::from_rgba(1.0, 1.0, 1.0, 0.12);
+        let text_primary = p.text_primary;
+        let text_secondary = p.text_secondary;
+        let text_muted = p.text_muted;
+
+        let exit_btn = button(
+            row![
+                text("Exit Fullscreen").size(12).color(text_primary),
+                text("Esc")
+                    .size(11)
+                    .font(iced::Font::MONOSPACE)
+                    .color(text_muted),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding(Padding::from([6, 12]))
+        .style(move |_, status| {
+            let bg = match status {
+                button::Status::Hovered | button::Status::Pressed => glass_hover,
+                _ => glass_bg,
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: text_primary,
+                border: Border {
+                    color: glass_border,
+                    width: 1.0,
+                    radius: 14.0.into(),
+                },
+                ..Default::default()
+            }
+        })
+        .on_press(Message::ExitFullscreen);
+
+        let top_overlay = container(exit_btn)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding::from([16, 20]))
+            .align_x(iced::alignment::Horizontal::Right)
+            .align_y(iced::alignment::Vertical::Top);
+
+        if self.files.is_empty() || self.view_mode != ViewMode::Photo {
+            return stack![stage, top_overlay]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        let path = &self.files[self.current_index];
+        let raw_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Photo");
+        let display_name = if raw_name.chars().count() > 38 {
+            let truncated: String = raw_name.chars().take(35).collect();
+            format!("{truncated}…")
+        } else {
+            raw_name.to_string()
+        };
+        let meta = self.library.get(path);
+
+        let nav_btn = |label: &'static str, msg: Message| {
+            button(text(label).size(14).color(text_primary))
+                .padding(Padding::from([2, 8]))
+                .style(move |_, status| {
+                    let bg = match status {
+                        button::Status::Hovered | button::Status::Pressed => {
+                            Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.14)))
+                        }
+                        _ => None,
+                    };
+                    button::Style {
+                        background: bg,
+                        text_color: text_primary,
+                        border: Border {
+                            radius: 10.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(msg)
+        };
+
+        let zoom_label = if self.transform.fit_mode {
+            "Fit".to_string()
+        } else {
+            format!("{}%", (self.transform.zoom * 100.0).round() as i32)
+        };
+        let zoom_msg = if self.transform.fit_mode {
+            Message::ZoomActual
+        } else {
+            Message::ZoomFit
+        };
+        let zoom_btn = button(
+            text(zoom_label)
+                .size(11)
+                .font(iced::Font::MONOSPACE)
+                .color(text_secondary),
+        )
+        .padding(Padding::from([2, 7]))
+        .style(move |_, status| {
+            let bg = match status {
+                button::Status::Hovered | button::Status::Pressed => {
+                    Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.14)))
+                }
+                _ => Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.06))),
+            };
+            button::Style {
+                background: bg,
+                text_color: text_secondary,
+                border: Border {
+                    radius: 8.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        })
+        .on_press(zoom_msg);
+
+        let mut hud_row = row![
+            nav_btn("‹", Message::PrevPhoto),
+            text(format!("{} / {}", self.current_index + 1, self.files.len()))
+                .size(11)
+                .font(iced::Font::MONOSPACE)
+                .color(text_secondary),
+            text(display_name).size(12).color(text_primary),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        match meta.flag {
+            CullFlag::Pick => {
+                hud_row = hud_row.push(toolbar_icon(
+                    IconKind::FlagPick,
+                    Color::from_rgb8(0x6A, 0xCF, 0x88),
+                    14.0,
+                ));
+            }
+            CullFlag::Reject => {
+                hud_row = hud_row.push(toolbar_icon(
+                    IconKind::FlagReject,
+                    Color::from_rgb8(0xE0, 0x6C, 0x75),
+                    14.0,
+                ));
+            }
+            CullFlag::Unflagged => {}
+        }
+
+        if meta.rating > 0 {
+            hud_row = hud_row.push(
+                text("★".repeat(meta.rating as usize))
+                    .size(11)
+                    .color(p.accent),
+            );
+        }
+
+        hud_row = hud_row.push(zoom_btn).push(nav_btn("›", Message::NextPhoto));
+
+        let bottom_pill = container(hud_row)
+            .padding(Padding::from([6, 12]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(glass_bg)),
+                border: Border {
+                    color: glass_border,
+                    width: 1.0,
+                    radius: 16.0.into(),
+                },
+                ..Default::default()
+            });
+
+        let bottom_overlay = container(bottom_pill)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding::from([20, 20]))
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(iced::alignment::Vertical::Bottom);
+
+        stack![stage, top_overlay, bottom_overlay]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
     fn view_photo_stage(&self) -> Element<'_, Message> {
         let p = &self.palette;
 
@@ -5286,7 +5631,15 @@ impl OmaphotosApp {
             .get(self.current_index)
             .map(|path| self.library.get(path).edits)
             .unwrap_or_default();
-        let show_crop_guides = self.show_render_lab && self.inspector_tab == InspectorTab::Edit;
+        let show_crop_guides = !self.fullscreen_mode
+            && !self.immersion_mode
+            && self.show_render_lab
+            && self.inspector_tab == InspectorTab::Edit;
+        let canvas_bg = if self.fullscreen_mode {
+            Color::BLACK
+        } else {
+            p.canvas_bg
+        };
 
         let canvas_widget = shader(PhotoCanvasProgram {
             slot: 0,
@@ -5295,7 +5648,7 @@ impl OmaphotosApp {
             edits: active_edits,
             show_crop_guides,
             transform: self.transform,
-            bg_color: p.canvas_bg,
+            bg_color: canvas_bg,
             accent_color: p.accent,
             scale_factor_bits: Arc::clone(&self.scale_factor_bits),
         })
@@ -5506,6 +5859,12 @@ impl OmaphotosApp {
             .map(|path| self.library.get(path).edits)
             .unwrap_or_default();
 
+        let canvas_bg = if self.fullscreen_mode {
+            Color::BLACK
+        } else {
+            p.canvas_bg
+        };
+
         let canvas_widget = shader(PhotoCanvasProgram {
             slot,
             photo: photo.clone(),
@@ -5513,7 +5872,7 @@ impl OmaphotosApp {
             edits: pane_edits,
             show_crop_guides: false,
             transform: self.transform,
-            bg_color: p.canvas_bg,
+            bg_color: canvas_bg,
             accent_color: p.accent,
             scale_factor_bits: Arc::clone(&self.scale_factor_bits),
         })
