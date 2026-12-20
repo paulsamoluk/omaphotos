@@ -16,6 +16,7 @@ pub enum IconKind {
     SplitWipe,
     BaselineCompare,
     Immersion,
+    Fullscreen,
     Filmstrip,
     Inspector,
     Settings,
@@ -166,6 +167,28 @@ impl<Message> canvas::Program<Message> for VectorIcon {
                         pb.line_to(c);
                     });
                     frame.stroke(&path, stroke);
+                }
+            }
+            IconKind::Fullscreen => {
+                // Outward diagonal arrows in opposing corners (classic fullscreen icon)
+                let arrows = [
+                    // Top-left arrow
+                    (p(3.0, 7.0), p(3.0, 3.0), p(7.0, 3.0), p(7.2, 7.2)),
+                    // Top-right arrow
+                    (p(11.0, 3.0), p(15.0, 3.0), p(15.0, 7.0), p(10.8, 7.2)),
+                    // Bottom-left arrow
+                    (p(3.0, 11.0), p(3.0, 15.0), p(7.0, 15.0), p(7.2, 10.8)),
+                    // Bottom-right arrow
+                    (p(11.0, 15.0), p(15.0, 15.0), p(15.0, 11.0), p(10.8, 10.8)),
+                ];
+                for (a, corner, b, tail) in arrows {
+                    let head = Path::new(|pb| {
+                        pb.move_to(a);
+                        pb.line_to(corner);
+                        pb.line_to(b);
+                    });
+                    frame.stroke(&head, stroke);
+                    frame.stroke(&Path::line(tail, corner), stroke);
                 }
             }
             IconKind::Filmstrip => {
