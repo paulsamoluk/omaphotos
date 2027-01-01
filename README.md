@@ -86,6 +86,7 @@ You can also pass a folder or image path directly:
 |---|---|
 | `B` | Toggle left **Folders / Favorites / Drives** sidebar |
 | `G` | Toggle **Grid View** ↔ **Photo View** |
+| `M` / `Ctrl+J` | Toggle **Grid View Info** / **Grid View Options** |
 | `V` | Toggle **2-Up Side-by-Side Compare** |
 | `/` | Instant **Search** (filename, tag, camera) |
 | `I` | Open **Camera / SD Card Import** |
