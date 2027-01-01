@@ -13,7 +13,10 @@ use iced::widget::{
     responsive, row, scrollable, shader, slider, space, stack, text, text_input, toggler, tooltip,
 };
 use iced::window;
-use iced::{Alignment, Background, Border, Color, Element, Event, Length, Padding, Subscription, Task};
+use iced::{
+    Alignment, Background, Border, Color, Element, Event, Length, Padding, Point, Rectangle,
+    Shadow, Size, Subscription, Task, Theme, Vector,
+};
 
 use crate::decoder::{
     DecodedPhoto, ThumbnailData, decode_photo, generate_thumbnail, paired_raw_ext,
@@ -63,6 +66,22 @@ pub enum InspectorTab {
 pub enum SettingsTab {
     General,
     About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridInfoField {
+    Filename,
+    Flag,
+    Rating,
+    Dimensions,
+    Camera,
+    Date,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GridContextMenu {
+    position: Point,
+    target: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +224,20 @@ pub enum Message {
     TrashFinished(Result<TrashSummary, String>),
     ClearActionNotice,
     SetGridThumbSize(f32),
+    ToggleGridViewOptionsBar,
+    SetGridShowInfo(bool),
+    ToggleGridInfoField(GridInfoField),
+    GridRightClickPos(Point),
+    GridTileRightClicked(usize),
+    GridBackgroundRightClicked(Point),
+    CloseGridContextMenu,
+    ContextMenuNoOp,
+    ContextMenuOpenPhoto(usize),
+    ContextMenuSetFlag(usize, CullFlag),
+    ContextMenuSetRating(usize, u8),
+    ContextMenuToggleOptionsBar,
+    ContextMenuSelectAll,
+    ContextMenuClearSelection,
     ModifiersChanged(Modifiers),
     KeyPressed(Key, Modifiers),
 }
@@ -306,6 +339,9 @@ pub struct OmaphotosApp {
     edit_redo: HashMap<PathBuf, Vec<PhotoEdits>>,
     last_edit_op: Option<(PathBuf, &'static str, Instant)>,
     grid_thumb_size: f32,
+    show_grid_view_options: bool,
+    grid_context_menu: Option<GridContextMenu>,
+    last_right_click_pos: Point,
     grid_selected: HashSet<usize>,
     grid_anchor: Option<usize>,
     editing_batch_tags: bool,
@@ -407,6 +443,9 @@ impl OmaphotosApp {
             edit_redo: HashMap::new(),
             last_edit_op: None,
             grid_thumb_size: 210.0,
+            show_grid_view_options: false,
+            grid_context_menu: None,
+            last_right_click_pos: Point::ORIGIN,
             grid_selected: HashSet::new(),
             grid_anchor: None,
             editing_batch_tags: false,
@@ -581,6 +620,7 @@ impl OmaphotosApp {
             self.editing_tags = false;
             self.editing_search = false;
             self.editing_batch_tags = false;
+            self.grid_context_menu = None;
             self.fullscreen_mode = true;
             self.fullscreen_hud_until = Some(Instant::now() + Duration::from_millis(2500));
 
@@ -1000,6 +1040,7 @@ impl OmaphotosApp {
                     self.show_settings = false;
                     self.import.open = false;
                     self.immersion_mode = false;
+                    self.grid_context_menu = None;
                     let files = scan_folder_with_options(&dir, self.app_settings.include_subfolders);
                     return Task::batch([fs_task, self.open_folder_with_index(dir, files, 0, true)]);
                 }
@@ -1072,6 +1113,7 @@ impl OmaphotosApp {
                 return self.set_fullscreen(false);
             }
             Message::ToggleSettings => {
+                self.grid_context_menu = None;
                 self.show_settings = !self.show_settings;
                 self.settings_status = None;
                 if self.show_settings {
@@ -1081,6 +1123,7 @@ impl OmaphotosApp {
                 }
             }
             Message::ToggleImport => {
+                self.grid_context_menu = None;
                 self.import.open = !self.import.open;
                 if self.import.open {
                     self.show_settings = false;
@@ -1406,6 +1449,7 @@ impl OmaphotosApp {
                 self.view_mode = mode;
                 self.show_settings = false;
                 self.import.open = false;
+                self.grid_context_menu = None;
                 if mode == ViewMode::Grid {
                     self.immersion_mode = false;
                     self.fullscreen_prev_view = None;
@@ -1420,6 +1464,7 @@ impl OmaphotosApp {
                     self.view_mode = ViewMode::Photo;
                     self.show_settings = false;
                     self.editing_batch_tags = false;
+                    self.grid_context_menu = None;
                     self.transform = ViewTransform::default();
                     return self.load_current_and_neighbors();
                 }
@@ -1983,6 +2028,7 @@ impl OmaphotosApp {
                 self.grid_sort = s;
             }
             Message::OpenLibraryScope(scope) => {
+                self.grid_context_menu = None;
                 return self.open_library_scope(scope);
             }
             Message::ToggleLibraryTags => {
@@ -2019,6 +2065,7 @@ impl OmaphotosApp {
                 return self.update(Message::OpenExportModal(true));
             }
             Message::OpenExportModal(picks_mode) => {
+                self.grid_context_menu = None;
                 self.export_picks_mode = picks_mode;
                 self.export_modal_open = true;
                 self.show_settings = false;
@@ -2361,6 +2408,123 @@ impl OmaphotosApp {
             Message::SetGridThumbSize(size) => {
                 self.grid_thumb_size = size.clamp(110.0, 360.0);
             }
+            Message::ToggleGridViewOptionsBar => {
+                self.show_grid_view_options = !self.show_grid_view_options;
+            }
+            Message::SetGridShowInfo(enabled) => {
+                self.app_settings.grid_view.show_info = enabled;
+                if enabled && !self.app_settings.grid_view.any_field_enabled() {
+                    self.app_settings.grid_view.show_filename = true;
+                }
+                self.app_settings.save();
+            }
+            Message::ToggleGridInfoField(field) => {
+                let gv = &mut self.app_settings.grid_view;
+                let turned_on = match field {
+                    GridInfoField::Filename => {
+                        gv.show_filename = !gv.show_filename;
+                        gv.show_filename
+                    }
+                    GridInfoField::Flag => {
+                        gv.show_flag = !gv.show_flag;
+                        gv.show_flag
+                    }
+                    GridInfoField::Rating => {
+                        gv.show_rating = !gv.show_rating;
+                        gv.show_rating
+                    }
+                    GridInfoField::Dimensions => {
+                        gv.show_dimensions = !gv.show_dimensions;
+                        gv.show_dimensions
+                    }
+                    GridInfoField::Camera => {
+                        gv.show_camera = !gv.show_camera;
+                        gv.show_camera
+                    }
+                    GridInfoField::Date => {
+                        gv.show_date = !gv.show_date;
+                        gv.show_date
+                    }
+                };
+                if turned_on {
+                    gv.show_info = true;
+                } else if !gv.any_field_enabled() {
+                    gv.show_info = false;
+                }
+                self.app_settings.save();
+            }
+            Message::GridRightClickPos(pos) => {
+                self.last_right_click_pos = pos;
+            }
+            Message::GridTileRightClicked(idx) => {
+                if idx < self.files.len() {
+                    self.grid_context_menu = Some(GridContextMenu {
+                        position: self.last_right_click_pos,
+                        target: Some(idx),
+                    });
+                }
+            }
+            Message::GridBackgroundRightClicked(pos) => {
+                self.last_right_click_pos = pos;
+                self.grid_context_menu = Some(GridContextMenu {
+                    position: pos,
+                    target: None,
+                });
+            }
+            Message::CloseGridContextMenu => {
+                self.grid_context_menu = None;
+            }
+            Message::ContextMenuNoOp => {}
+            Message::ContextMenuOpenPhoto(idx) => {
+                self.grid_context_menu = None;
+                return self.update(Message::OpenPhotoAt(idx));
+            }
+            Message::ContextMenuSetFlag(idx, flag) => {
+                self.grid_context_menu = None;
+                if self.grid_selected.len() > 1 && self.grid_selected.contains(&idx) {
+                    let indices: Vec<usize> = self.grid_selected.iter().copied().collect();
+                    for i in indices {
+                        if let Some(path) = self.files.get(i).cloned() {
+                            self.library.set_flag(&path, flag);
+                            self.maybe_write_xmp(&path);
+                        }
+                    }
+                } else if let Some(path) = self.files.get(idx).cloned() {
+                    self.current_index = idx;
+                    self.library.set_flag(&path, flag);
+                    self.maybe_write_xmp(&path);
+                }
+            }
+            Message::ContextMenuSetRating(idx, stars) => {
+                self.grid_context_menu = None;
+                if self.grid_selected.len() > 1 && self.grid_selected.contains(&idx) {
+                    let indices: Vec<usize> = self.grid_selected.iter().copied().collect();
+                    for i in indices {
+                        if let Some(path) = self.files.get(i).cloned() {
+                            self.library.set_rating(&path, stars);
+                            self.maybe_write_xmp(&path);
+                        }
+                    }
+                } else if let Some(path) = self.files.get(idx).cloned() {
+                    self.current_index = idx;
+                    let cur = self.library.get(&path).rating;
+                    let next = if stars > 0 && cur == stars { 0 } else { stars };
+                    self.library.set_rating(&path, next);
+                    self.maybe_write_xmp(&path);
+                }
+            }
+            Message::ContextMenuToggleOptionsBar => {
+                self.grid_context_menu = None;
+                self.show_grid_view_options = !self.show_grid_view_options;
+            }
+            Message::ContextMenuSelectAll => {
+                self.grid_context_menu = None;
+                return self.update(Message::GridSelectAllVisible);
+            }
+            Message::ContextMenuClearSelection => {
+                self.grid_context_menu = None;
+                return self.update(Message::GridClearSelection);
+            }
             Message::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers;
             }
@@ -2413,6 +2577,9 @@ impl OmaphotosApp {
                             "v" if modifiers.shift() => {
                                 return self.update(Message::PastePhotoEdits);
                             }
+                            "j" if !modifiers.shift() && self.view_mode == ViewMode::Grid => {
+                                return self.update(Message::ToggleGridViewOptionsBar);
+                            }
                             _ => {}
                         }
                     }
@@ -2447,6 +2614,13 @@ impl OmaphotosApp {
                                 && !self.grid_selected.is_empty()
                             {
                                 return self.update(Message::StartBatchTagging);
+                            }
+                            return Task::none();
+                        }
+                        "m" => {
+                            if self.view_mode == ViewMode::Grid && !self.show_settings {
+                                let next = !self.app_settings.grid_view.show_info;
+                                return self.update(Message::SetGridShowInfo(next));
                             }
                             return Task::none();
                         }
@@ -2564,6 +2738,10 @@ impl OmaphotosApp {
                     Key::Named(Named::Escape) => {
                         if self.fullscreen_mode {
                             return self.set_fullscreen(false);
+                        } else if self.grid_context_menu.is_some() {
+                            self.grid_context_menu = None;
+                        } else if self.show_grid_view_options && self.view_mode == ViewMode::Grid {
+                            self.show_grid_view_options = false;
                         } else if !self.grid_selected.is_empty() && self.view_mode == ViewMode::Grid {
                             self.grid_selected.clear();
                             self.batch_tag_status = None;
@@ -2675,14 +2853,43 @@ impl OmaphotosApp {
         } else {
             self.palette.canvas_bg
         };
-        container(content)
+        let root_container = container(content)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| container::Style {
                 background: Some(Background::Color(bg)),
                 ..Default::default()
-            })
-            .into()
+            });
+
+        let show_ctx_menu = self.grid_context_menu.filter(|_| {
+            !is_fullscreen_stage
+                && !self.show_settings
+                && !self.import.open
+                && !self.export_modal_open
+                && self.view_mode == ViewMode::Grid
+        });
+
+        if let Some(menu) = show_ctx_menu {
+            let backdrop = mouse_area(
+                container(text(""))
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .on_press(Message::CloseGridContextMenu)
+            .on_right_press(Message::CloseGridContextMenu)
+            .on_scroll(|_| Message::CloseGridContextMenu)
+            .interaction(mouse::Interaction::Idle);
+
+            let menu_layer =
+                responsive(move |viewport| self.view_grid_context_menu(menu, viewport));
+
+            stack![root_container, backdrop, menu_layer]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            root_container.into()
+        }
     }
 
     fn view_sidebar(&self) -> Element<'_, Message> {
@@ -3282,11 +3489,68 @@ impl OmaphotosApp {
                 .spacing(16)
                 .align_y(Alignment::Center);
 
+                let gv = self.app_settings.grid_view;
+                let grid_info_toggle = row![
+                    column![
+                        text("Show File Info Under Grid Thumbnails")
+                            .size(14)
+                            .color(p.text_primary),
+                        text("Display selected metadata in a fixed-height footer below each tile so rows stay aligned. Press M in Grid View to toggle or Ctrl+J for options.")
+                            .size(12)
+                            .color(p.text_secondary),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                    toggler(gv.show_info).on_toggle(Message::SetGridShowInfo),
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center);
+
+                let grid_field_chips = row![
+                    self.chrome_button(
+                        "Filename",
+                        gv.show_info && gv.show_filename,
+                        Message::ToggleGridInfoField(GridInfoField::Filename),
+                    ),
+                    self.chrome_button(
+                        "Flag",
+                        gv.show_info && gv.show_flag,
+                        Message::ToggleGridInfoField(GridInfoField::Flag),
+                    ),
+                    self.chrome_button(
+                        "Rating",
+                        gv.show_info && gv.show_rating,
+                        Message::ToggleGridInfoField(GridInfoField::Rating),
+                    ),
+                    self.chrome_button(
+                        "Dimensions",
+                        gv.show_info && gv.show_dimensions,
+                        Message::ToggleGridInfoField(GridInfoField::Dimensions),
+                    ),
+                    self.chrome_button(
+                        "Camera",
+                        gv.show_info && gv.show_camera,
+                        Message::ToggleGridInfoField(GridInfoField::Camera),
+                    ),
+                    self.chrome_button(
+                        "Date",
+                        gv.show_info && gv.show_date,
+                        Message::ToggleGridInfoField(GridInfoField::Date),
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .wrap();
+
                 column![
                     text("METADATA & SIDECARS").size(11).color(p.text_muted),
                     xmp_toggle,
                     sync_row,
                     raw_pair_toggle,
+                    self.divider(),
+                    text("GRID VIEW OPTIONS").size(11).color(p.text_muted),
+                    grid_info_toggle,
+                    grid_field_chips,
                     self.divider(),
                     text("RENDERING DEFAULTS").size(11).color(p.text_muted),
                     render_defaults_row,
@@ -4812,6 +5076,14 @@ impl OmaphotosApp {
             right_grid_controls = right_grid_controls.push(actions_menu);
         }
 
+        let view_opts_active =
+            self.show_grid_view_options || self.app_settings.grid_view.footer_height() > 0.0;
+        right_grid_controls = right_grid_controls.push(self.chrome_button(
+            "View Options",
+            view_opts_active,
+            Message::ToggleGridViewOptionsBar,
+        ));
+
         // Dedicated, uncrowded Thumbnail Size slider on the right
         let size_control = row![
             text("Size").size(11).color(p.text_muted),
@@ -4866,17 +5138,34 @@ impl OmaphotosApp {
             .align_x(Alignment::Center)
             .align_y(Alignment::Center);
 
-            return column![filter_bar, empty]
+            let mut empty_col = column![filter_bar]
                 .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
+                .height(Length::Fill);
+            if self.show_grid_view_options {
+                empty_col = empty_col.push(self.view_grid_options_bar());
+            }
+            let empty_area = right_click_layer(
+                empty.into(),
+                Message::GridRightClickPos,
+                Message::GridBackgroundRightClicked,
+            );
+            return empty_col.push(empty_area).into();
         }
 
         let grid_body = responsive(move |size| self.build_justified_grid(size.width));
+        let grid_area = right_click_layer(
+            grid_body.into(),
+            Message::GridRightClickPos,
+            Message::GridBackgroundRightClicked,
+        );
 
         let mut grid_col = column![filter_bar]
             .width(Length::Fill)
             .height(Length::Fill);
+
+        if self.show_grid_view_options {
+            grid_col = grid_col.push(self.view_grid_options_bar());
+        }
 
         if self.confirm_trash_rejects {
             let warn_bg = Color::from_rgba(0.88, 0.42, 0.46, 0.16);
@@ -4941,7 +5230,444 @@ impl OmaphotosApp {
             grid_col = grid_col.push(self.view_grid_batch_bar());
         }
 
-        grid_col.push(grid_body).into()
+        grid_col.push(grid_area).into()
+    }
+
+    fn view_grid_context_menu(
+        &self,
+        menu: GridContextMenu,
+        viewport: Size,
+    ) -> Element<'_, Message> {
+        const MENU_W: f32 = 224.0;
+        let p = &self.palette;
+        let gv = self.app_settings.grid_view;
+        let text_primary = p.text_primary;
+        let text_muted = p.text_muted;
+        let accent = p.accent;
+        let border = p.border;
+        let hover_bg = Color::from_rgba(1.0, 1.0, 1.0, 0.08);
+        let green = Color::from_rgb8(0x6A, 0xCF, 0x88);
+        let red = Color::from_rgb8(0xE0, 0x6C, 0x75);
+
+        let menu_row_style = move |_theme: &Theme, status: button::Status| {
+            let bg = match status {
+                button::Status::Hovered | button::Status::Pressed => Some(Background::Color(hover_bg)),
+                _ => None,
+            };
+            button::Style {
+                background: bg,
+                text_color: text_primary,
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: 5.0.into(),
+                },
+                ..Default::default()
+            }
+        };
+
+        let menu_action = |label: &'static str, shortcut: Option<&'static str>, msg: Message| {
+            let mut r = row![
+                container(text("")).width(Length::Fixed(14.0)),
+                text(label)
+                    .size(12)
+                    .color(text_primary)
+                    .wrapping(text::Wrapping::None),
+                space::horizontal(),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            if let Some(sc) = shortcut {
+                r = r.push(
+                    text(sc)
+                        .size(10)
+                        .font(iced::Font::MONOSPACE)
+                        .color(text_muted)
+                        .wrapping(text::Wrapping::None),
+                );
+            }
+            button(r)
+                .width(Length::Fill)
+                .padding(Padding::from([5, 8]))
+                .style(menu_row_style)
+                .on_press(msg)
+        };
+
+        let menu_toggle =
+            |label: &'static str, checked: bool, shortcut: Option<&'static str>, msg: Message| {
+                let mark = if checked { "✓" } else { "" };
+                let mut r = row![
+                    container(text(mark).size(11).color(accent))
+                        .width(Length::Fixed(14.0))
+                        .align_x(Alignment::Center),
+                    text(label)
+                        .size(12)
+                        .color(text_primary)
+                        .wrapping(text::Wrapping::None),
+                    space::horizontal(),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                if let Some(sc) = shortcut {
+                    r = r.push(
+                        text(sc)
+                            .size(10)
+                            .font(iced::Font::MONOSPACE)
+                            .color(text_muted)
+                            .wrapping(text::Wrapping::None),
+                    );
+                }
+                button(r)
+                    .width(Length::Fill)
+                    .padding(Padding::from([5, 8]))
+                    .style(menu_row_style)
+                    .on_press(msg)
+            };
+
+        let menu_divider = || {
+            container(
+                container(text(""))
+                    .width(Length::Fill)
+                    .height(Length::Fixed(1.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(border)),
+                        ..Default::default()
+                    }),
+            )
+            .width(Length::Fill)
+            .padding(Padding::from([4, 4]))
+        };
+
+        let mut items_col = column![].spacing(2);
+        let mut est_h = 12.0_f32;
+
+        if let Some(idx) = menu.target.filter(|&i| i < self.files.len()) {
+            let path = &self.files[idx];
+            let meta = self.library.get(path);
+            let batch_mode = self.grid_selected.len() > 1 && self.grid_selected.contains(&idx);
+
+            let header_label = if batch_mode {
+                format!("{} selected photos", self.grid_selected.len())
+            } else {
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Photo");
+                truncate_middle(fname, 28)
+            };
+            items_col = items_col.push(
+                container(
+                    text(header_label)
+                        .size(11)
+                        .color(text_muted)
+                        .wrapping(text::Wrapping::None),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([2, 8])),
+            );
+            est_h += 22.0;
+
+            if !batch_mode {
+                items_col = items_col.push(menu_action(
+                    "Open Photo",
+                    Some("Enter"),
+                    Message::ContextMenuOpenPhoto(idx),
+                ));
+                est_h += 28.0;
+            }
+
+            let pick_active = !batch_mode && meta.flag == CullFlag::Pick;
+            let reject_active = !batch_mode && meta.flag == CullFlag::Reject;
+            let cull_btn_style = move |active_tint: Option<Color>| {
+                move |_theme: &Theme, status: button::Status| {
+                    let bg = match (active_tint, status) {
+                        (Some(tint), button::Status::Hovered | button::Status::Pressed) => {
+                            Color { a: 0.28, ..tint }
+                        }
+                        (Some(tint), _) => Color { a: 0.18, ..tint },
+                        (None, button::Status::Hovered | button::Status::Pressed) => hover_bg,
+                        (None, _) => Color::from_rgba(1.0, 1.0, 1.0, 0.03),
+                    };
+                    let b_col = active_tint
+                        .map(|t| Color { a: 0.50, ..t })
+                        .unwrap_or(border);
+                    button::Style {
+                        background: Some(Background::Color(bg)),
+                        text_color: text_primary,
+                        border: Border {
+                            color: b_col,
+                            width: 1.0,
+                            radius: 5.0.into(),
+                        },
+                        ..Default::default()
+                    }
+                }
+            };
+
+            let cull_row = container(
+                row![
+                    button(
+                        row![
+                            toolbar_icon(IconKind::FlagPick, green, 11.0),
+                            text("Pick").size(11).color(text_primary),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center)
+                    )
+                    .width(Length::Fill)
+                    .padding(Padding::from([4, 6]))
+                    .style(cull_btn_style(pick_active.then_some(green)))
+                    .on_press(Message::ContextMenuSetFlag(idx, CullFlag::Pick)),
+                    button(
+                        row![
+                            toolbar_icon(IconKind::FlagReject, red, 11.0),
+                            text("Reject").size(11).color(text_primary),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center)
+                    )
+                    .width(Length::Fill)
+                    .padding(Padding::from([4, 6]))
+                    .style(cull_btn_style(reject_active.then_some(red)))
+                    .on_press(Message::ContextMenuSetFlag(idx, CullFlag::Reject)),
+                    button(
+                        container(text("Clear").size(11).color(p.text_secondary))
+                            .width(Length::Fill)
+                            .align_x(Alignment::Center)
+                    )
+                    .width(Length::Fill)
+                    .padding(Padding::from([4, 6]))
+                    .style(cull_btn_style(None))
+                    .on_press(Message::ContextMenuSetFlag(idx, CullFlag::Unflagged)),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(Padding::from([3, 4]));
+            items_col = items_col.push(cull_row);
+            est_h += 32.0;
+
+            let dim_star = Color { a: 0.28, ..text_muted };
+            let mut rating_row = row![
+                text("Rating").size(11).color(p.text_secondary),
+                space::horizontal(),
+                button(text("×").size(12).color(text_muted))
+                    .padding(Padding::from([1, 4]))
+                    .style(menu_row_style)
+                    .on_press(Message::ContextMenuSetRating(idx, 0)),
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center);
+            for s in 1..=5_u8 {
+                let star_color = if !batch_mode && s <= meta.rating {
+                    accent
+                } else {
+                    dim_star
+                };
+                rating_row = rating_row.push(
+                    button(text("★").size(12).color(star_color))
+                        .padding(Padding::from([1, 3]))
+                        .style(menu_row_style)
+                        .on_press(Message::ContextMenuSetRating(idx, s)),
+                );
+            }
+            items_col = items_col.push(
+                container(rating_row)
+                    .width(Length::Fill)
+                    .padding(Padding::from([3, 8])),
+            );
+            est_h += 28.0;
+
+            items_col = items_col.push(menu_divider());
+            est_h += 11.0;
+        }
+
+        items_col = items_col.push(
+            container(text("GRID VIEW INFO").size(10).color(text_muted))
+                .width(Length::Fill)
+                .padding(Padding::from([3, 8])),
+        );
+        est_h += 21.0;
+
+        items_col = items_col
+            .push(menu_toggle(
+                "Show File Info",
+                gv.show_info,
+                Some("M"),
+                Message::SetGridShowInfo(!gv.show_info),
+            ))
+            .push(menu_toggle(
+                "Filename",
+                gv.show_info && gv.show_filename,
+                None,
+                Message::ToggleGridInfoField(GridInfoField::Filename),
+            ))
+            .push(menu_toggle(
+                "Flag",
+                gv.show_info && gv.show_flag,
+                None,
+                Message::ToggleGridInfoField(GridInfoField::Flag),
+            ))
+            .push(menu_toggle(
+                "Rating",
+                gv.show_info && gv.show_rating,
+                None,
+                Message::ToggleGridInfoField(GridInfoField::Rating),
+            ))
+            .push(menu_toggle(
+                "Dimensions",
+                gv.show_info && gv.show_dimensions,
+                None,
+                Message::ToggleGridInfoField(GridInfoField::Dimensions),
+            ))
+            .push(menu_toggle(
+                "Camera",
+                gv.show_info && gv.show_camera,
+                None,
+                Message::ToggleGridInfoField(GridInfoField::Camera),
+            ))
+            .push(menu_toggle(
+                "Date Taken",
+                gv.show_info && gv.show_date,
+                None,
+                Message::ToggleGridInfoField(GridInfoField::Date),
+            ))
+            .push(menu_divider())
+            .push(menu_action(
+                if self.show_grid_view_options {
+                    "Hide View Options Bar"
+                } else {
+                    "View Options Bar…"
+                },
+                Some("Ctrl+J"),
+                Message::ContextMenuToggleOptionsBar,
+            ));
+        est_h += 7.0 * 28.0 + 11.0 + 28.0;
+
+        if !self.grid_selected.is_empty() {
+            items_col = items_col.push(menu_action(
+                "Clear Selection",
+                Some("Esc"),
+                Message::ContextMenuClearSelection,
+            ));
+            est_h += 28.0;
+        } else if !self.files.is_empty() {
+            items_col = items_col.push(menu_action(
+                "Select All Visible",
+                None,
+                Message::ContextMenuSelectAll,
+            ));
+            est_h += 28.0;
+        }
+
+        let surface_el = p.surface_elevated;
+        let menu_card = container(items_col)
+            .width(Length::Fixed(MENU_W))
+            .padding(Padding::from([6, 6]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(surface_el)),
+                border: Border {
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
+                    offset: Vector::new(0.0, 6.0),
+                    blur_radius: 18.0,
+                },
+                ..Default::default()
+            });
+
+        let menu_interactive = mouse_area(menu_card)
+            .on_press(Message::ContextMenuNoOp)
+            .on_right_press(Message::ContextMenuNoOp)
+            .on_scroll(|_| Message::ContextMenuNoOp)
+            .interaction(mouse::Interaction::Idle);
+
+        let clamped = clamp_context_menu_pos(menu.position, MENU_W, est_h, viewport);
+
+        container(menu_interactive)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding {
+                top: clamped.y,
+                left: clamped.x,
+                right: 0.0,
+                bottom: 0.0,
+            })
+            .into()
+    }
+
+    fn view_grid_options_bar(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+        let gv = self.app_settings.grid_view;
+
+        let chips = row![
+            self.chrome_button(
+                "Filename",
+                gv.show_info && gv.show_filename,
+                Message::ToggleGridInfoField(GridInfoField::Filename),
+            ),
+            self.chrome_button(
+                "Flag",
+                gv.show_info && gv.show_flag,
+                Message::ToggleGridInfoField(GridInfoField::Flag),
+            ),
+            self.chrome_button(
+                "Rating",
+                gv.show_info && gv.show_rating,
+                Message::ToggleGridInfoField(GridInfoField::Rating),
+            ),
+            self.chrome_button(
+                "Dimensions",
+                gv.show_info && gv.show_dimensions,
+                Message::ToggleGridInfoField(GridInfoField::Dimensions),
+            ),
+            self.chrome_button(
+                "Camera",
+                gv.show_info && gv.show_camera,
+                Message::ToggleGridInfoField(GridInfoField::Camera),
+            ),
+            self.chrome_button(
+                "Date",
+                gv.show_info && gv.show_date,
+                Message::ToggleGridInfoField(GridInfoField::Date),
+            ),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .wrap();
+
+        let bar_row = row![
+            text("Grid Info").size(12).color(p.text_secondary),
+            toggler(gv.show_info).on_toggle(Message::SetGridShowInfo),
+            chips,
+            space::horizontal(),
+            text("M toggle · Ctrl+J options")
+                .size(11)
+                .color(p.text_muted),
+            self.chrome_button("Done", false, Message::ToggleGridViewOptionsBar),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let bg = p.surface_elevated;
+        let border = p.border;
+        container(bar_row)
+            .width(Length::Fill)
+            .padding(Padding::from([7, 16]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(bg)),
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
     }
 
     fn view_grid_batch_bar(&self) -> Element<'_, Message> {
@@ -5290,10 +6016,27 @@ impl OmaphotosApp {
                 .into()
         };
 
+        let gv = self.app_settings.grid_view;
+        let show_primary = gv.show_primary_row();
+        let show_secondary = gv.show_secondary_row();
+        let footer_h = gv.footer_height();
+        let total_h = height + footer_h;
+
+        let pill_flag = if show_primary && gv.show_flag {
+            CullFlag::Unflagged
+        } else {
+            meta.flag
+        };
+        let pill_rating = if show_primary && gv.show_rating {
+            0
+        } else {
+            meta.rating
+        };
+
         let is_edited = !meta.edits.is_default();
-        let tile_inner: Element<'_, Message> = if is_multi_selected
-            || meta.flag != CullFlag::Unflagged
-            || meta.rating > 0
+        let img_layer: Element<'_, Message> = if is_multi_selected
+            || pill_flag != CullFlag::Unflagged
+            || pill_rating > 0
             || !meta.tags.is_empty()
             || is_edited
         {
@@ -5301,7 +6044,7 @@ impl OmaphotosApp {
             if is_multi_selected {
                 badge_row = badge_row.push(text("✓").size(10).color(p.accent));
             }
-            match meta.flag {
+            match pill_flag {
                 CullFlag::Pick => {
                     badge_row = badge_row.push(toolbar_icon(
                         IconKind::FlagPick,
@@ -5321,9 +6064,9 @@ impl OmaphotosApp {
             if is_edited {
                 badge_row = badge_row.push(toolbar_icon(IconKind::EditedBadge, p.accent, 13.0));
             }
-            if meta.rating > 0 {
+            if pill_rating > 0 {
                 badge_row = badge_row.push(
-                    text("★".repeat(meta.rating as usize))
+                    text("★".repeat(pill_rating as usize))
                         .size(10)
                         .color(p.accent),
                 );
@@ -5332,28 +6075,190 @@ impl OmaphotosApp {
                 badge_row = badge_row.push(
                     text(format!("#{}", meta.tags.len()))
                         .size(10)
-                        .color(p.text_muted),
+                        .color(p.text_secondary),
                 );
             }
-            let badge_bg = Color::from_rgba(0.06, 0.06, 0.08, 0.92);
-            column![
-                img_el,
-                container(badge_row)
-                    .width(Length::Fixed(width))
-                    .padding(Padding::from([3, 6]))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(badge_bg)),
-                        ..Default::default()
-                    }),
-            ]
-            .into()
+            let badge_bg = Color::from_rgba(0.06, 0.06, 0.08, 0.80);
+            let badge_border = Color::from_rgba(1.0, 1.0, 1.0, 0.14);
+            let badge_pill = container(badge_row)
+                .padding(Padding::from([3, 7]))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(badge_bg)),
+                    border: Border {
+                        color: badge_border,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..Default::default()
+                });
+            let badge_overlay = container(badge_pill)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding::from([6, 6]))
+                .align_x(iced::alignment::Horizontal::Left)
+                .align_y(iced::alignment::Vertical::Bottom);
+            stack![img_el, badge_overlay]
+                .width(Length::Fixed(width))
+                .height(Length::Fixed(height))
+                .clip(true)
+                .into()
         } else {
             img_el
         };
 
+        let tile_content: Element<'_, Message> = if footer_h > 0.0 {
+            let mut footer_col = column![].spacing(2);
+
+            if show_primary {
+                let show_dim_stars = !gv.show_filename || width >= 170.0;
+                let mut right_reserved_px = 0.0_f32;
+                if gv.show_flag && meta.flag != CullFlag::Unflagged {
+                    right_reserved_px += 16.0;
+                }
+                if gv.show_rating {
+                    if show_dim_stars {
+                        right_reserved_px += 44.0;
+                    } else if meta.rating > 0 {
+                        right_reserved_px += meta.rating as f32 * 9.0 + 4.0;
+                    }
+                }
+
+                let mut primary_row = row![].spacing(4).align_y(Alignment::Center);
+                if gv.show_filename {
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("…");
+                    let max_chars = (((width - 14.0 - right_reserved_px).max(30.0) / 6.6).floor()
+                        as usize)
+                        .max(6);
+                    primary_row = primary_row.push(
+                        text(truncate_middle(fname, max_chars))
+                            .size(11)
+                            .color(p.text_primary)
+                            .wrapping(text::Wrapping::None),
+                    );
+                }
+                primary_row = primary_row.push(space::horizontal());
+                if gv.show_flag {
+                    match meta.flag {
+                        CullFlag::Pick => {
+                            primary_row = primary_row.push(toolbar_icon(
+                                IconKind::FlagPick,
+                                Color::from_rgb8(0x6A, 0xCF, 0x88),
+                                12.0,
+                            ));
+                        }
+                        CullFlag::Reject => {
+                            primary_row = primary_row.push(toolbar_icon(
+                                IconKind::FlagReject,
+                                Color::from_rgb8(0xE0, 0x6C, 0x75),
+                                12.0,
+                            ));
+                        }
+                        CullFlag::Unflagged => {}
+                    }
+                }
+                if gv.show_rating {
+                    let dim_star = Color { a: 0.18, ..p.text_muted };
+                    if show_dim_stars {
+                        let mut stars_row = row![].spacing(0).align_y(Alignment::Center);
+                        if meta.rating > 0 {
+                            stars_row = stars_row.push(
+                                text("★".repeat(meta.rating as usize))
+                                    .size(10)
+                                    .color(p.accent)
+                                    .wrapping(text::Wrapping::None),
+                            );
+                        }
+                        if meta.rating < 5 {
+                            stars_row = stars_row.push(
+                                text("★".repeat((5 - meta.rating) as usize))
+                                    .size(10)
+                                    .color(dim_star)
+                                    .wrapping(text::Wrapping::None),
+                            );
+                        }
+                        primary_row = primary_row.push(stars_row);
+                    } else if meta.rating > 0 {
+                        primary_row = primary_row.push(
+                            text("★".repeat(meta.rating as usize))
+                                .size(10)
+                                .color(p.accent)
+                                .wrapping(text::Wrapping::None),
+                        );
+                    }
+                }
+                footer_col = footer_col.push(
+                    container(primary_row)
+                        .width(Length::Fill)
+                        .height(Length::Fixed(16.0))
+                        .align_y(Alignment::Center),
+                );
+            }
+
+            if show_secondary {
+                let mut parts: Vec<String> = Vec::new();
+                if gv.show_dimensions && meta.width > 0 && meta.height > 0 {
+                    parts.push(format!("{}×{}", meta.width, meta.height));
+                }
+                if gv.show_camera
+                    && let Some(cam) = meta.camera.as_deref()
+                {
+                    let trimmed = cam.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
+                }
+                if gv.show_date
+                    && let Some(date) = meta.date_taken.as_deref().and_then(format_compact_grid_date)
+                {
+                    parts.push(date);
+                }
+                let sec_inner: Element<'_, Message> = if parts.is_empty() {
+                    space::horizontal().into()
+                } else {
+                    let joined = parts.join(" · ");
+                    let max_chars = (((width - 14.0).max(30.0) / 5.8).floor() as usize).max(6);
+                    text(truncate_end(&joined, max_chars))
+                        .size(10)
+                        .color(p.text_muted)
+                        .wrapping(text::Wrapping::None)
+                        .into()
+                };
+                footer_col = footer_col.push(
+                    container(sec_inner)
+                        .width(Length::Fill)
+                        .height(Length::Fixed(14.0))
+                        .align_y(Alignment::Center),
+                );
+            }
+
+            let footer_bg = p.surface;
+            let footer_el = container(footer_col)
+                .width(Length::Fixed(width))
+                .height(Length::Fixed(footer_h))
+                .padding(Padding::from([4, 7]))
+                .clip(true)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(footer_bg)),
+                    ..Default::default()
+                });
+
+            column![img_layer, footer_el]
+                .width(Length::Fixed(width))
+                .height(Length::Fixed(total_h))
+                .into()
+        } else {
+            img_layer
+        };
+
         let surface_el = p.surface_elevated;
-        button(tile_inner)
+        let tile_btn = button(tile_content)
+            .width(Length::Fixed(width))
+            .height(Length::Fixed(total_h))
             .padding(0)
+            .clip(true)
             .style(move |_, status| {
                 let b_col = match status {
                     button::Status::Hovered => Color { a: 1.0, ..border_color },
@@ -5369,7 +6274,10 @@ impl OmaphotosApp {
                     ..Default::default()
                 }
             })
-            .on_press(Message::GridTileClicked(idx))
+            .on_press(Message::GridTileClicked(idx));
+
+        mouse_area(tile_btn)
+            .on_right_press(Message::GridTileRightClicked(idx))
             .into()
     }
 
@@ -6963,5 +7871,279 @@ fn compact_path_display(path: &std::path::Path) -> String {
         format!("…/{}", comps[comps.len() - 3..].join("/"))
     } else {
         path.to_string_lossy().to_string()
+    }
+}
+
+fn truncate_middle(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 3 {
+        return chars.into_iter().take(max_chars).collect();
+    }
+    let tail_len = 8.min(max_chars / 2);
+    let head_len = max_chars.saturating_sub(tail_len + 1);
+    let mut out = String::with_capacity(max_chars);
+    for ch in &chars[..head_len] {
+        out.push(*ch);
+    }
+    out.push('…');
+    for ch in &chars[chars.len() - tail_len..] {
+        out.push(*ch);
+    }
+    out
+}
+
+fn truncate_end(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 1 {
+        return chars.into_iter().take(max_chars).collect();
+    }
+    let mut out = String::with_capacity(max_chars);
+    for ch in &chars[..max_chars - 1] {
+        out.push(*ch);
+    }
+    out.push('…');
+    out
+}
+
+fn format_compact_grid_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let day = date_day_key(Some(trimmed))?;
+    if trimmed.len() >= 16 {
+        let bytes = trimmed.as_bytes();
+        if bytes[11].is_ascii_digit()
+            && bytes[12].is_ascii_digit()
+            && bytes[13] == b':'
+            && bytes[14].is_ascii_digit()
+            && bytes[15].is_ascii_digit()
+        {
+            return Some(format!("{} {}", day, &trimmed[11..16]));
+        }
+    }
+    Some(day)
+}
+
+fn clamp_context_menu_pos(pos: Point, menu_w: f32, menu_h: f32, viewport: Size) -> Point {
+    let margin = 8.0_f32;
+    let max_x = (viewport.width - menu_w - margin).max(margin);
+    let max_y = (viewport.height - menu_h - margin).max(margin);
+    Point::new(pos.x.clamp(margin, max_x), pos.y.clamp(margin, max_y))
+}
+
+struct RightClickLayer<'a, Message> {
+    content: Element<'a, Message>,
+    on_right_click_pos: Box<dyn Fn(Point) -> Message + 'a>,
+    on_background_right_click: Box<dyn Fn(Point) -> Message + 'a>,
+}
+
+fn right_click_layer<'a, Message: 'a>(
+    content: Element<'a, Message>,
+    on_right_click_pos: impl Fn(Point) -> Message + 'a,
+    on_background_right_click: impl Fn(Point) -> Message + 'a,
+) -> Element<'a, Message> {
+    Element::new(RightClickLayer {
+        content,
+        on_right_click_pos: Box::new(on_right_click_pos),
+        on_background_right_click: Box::new(on_background_right_click),
+    })
+}
+
+impl<Message> iced::advanced::Widget<Message, Theme, iced::Renderer> for RightClickLayer<'_, Message> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![iced::advanced::widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &iced::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let right_click_pos = match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                cursor.position_over(layout.bounds())
+            }
+            _ => None,
+        };
+
+        if let Some(pos) = right_click_pos {
+            shell.publish((self.on_right_click_pos)(pos));
+        }
+
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+
+        if let Some(pos) = right_click_pos
+            && !shell.is_event_captured()
+        {
+            shell.publish((self.on_background_right_click)(pos));
+            shell.capture_event();
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Point, Size, clamp_context_menu_pos, format_compact_grid_date, truncate_end,
+        truncate_middle,
+    };
+
+    #[test]
+    fn clamp_context_menu_pos_keeps_menu_inside_viewport() {
+        let vp = Size::new(1000.0, 700.0);
+        assert_eq!(
+            clamp_context_menu_pos(Point::new(120.0, 150.0), 224.0, 300.0, vp),
+            Point::new(120.0, 150.0)
+        );
+        assert_eq!(
+            clamp_context_menu_pos(Point::new(950.0, 150.0), 224.0, 300.0, vp),
+            Point::new(768.0, 150.0)
+        );
+        assert_eq!(
+            clamp_context_menu_pos(Point::new(120.0, 650.0), 224.0, 300.0, vp),
+            Point::new(120.0, 392.0)
+        );
+        assert_eq!(
+            clamp_context_menu_pos(Point::new(-20.0, -10.0), 224.0, 300.0, Size::new(180.0, 200.0)),
+            Point::new(8.0, 8.0)
+        );
+    }
+
+    #[test]
+    fn truncate_middle_preserves_extension_and_handles_utf8() {
+        assert_eq!(truncate_middle("DSC_0001.JPG", 12), "DSC_0001.JPG");
+        assert_eq!(truncate_middle("very_long_photo_name_1234.JPG", 14), "very_l…234.JPG");
+        assert_eq!(truncate_middle("café_été_0042.jpg", 11), "café_…2.jpg");
+        assert_eq!(truncate_middle("abcdef", 3), "abc");
+    }
+
+    #[test]
+    fn truncate_end_handles_ascii_and_utf8() {
+        assert_eq!(truncate_end("FUJIFILM X-T5", 20), "FUJIFILM X-T5");
+        assert_eq!(truncate_end("FUJIFILM X-T5", 9), "FUJIFILM…");
+        assert_eq!(truncate_end("ééééé", 3), "éé…");
+        assert_eq!(truncate_end("abc", 1), "a");
+    }
+
+    #[test]
+    fn format_compact_grid_date_formats_exif_strings() {
+        assert_eq!(
+            format_compact_grid_date("2026:12:27 14:35:09"),
+            Some("2026-12-27 14:35".to_string())
+        );
+        assert_eq!(
+            format_compact_grid_date("2026-12-27"),
+            Some("2026-12-27".to_string())
+        );
+        assert_eq!(format_compact_grid_date("invalid"), None);
     }
 }

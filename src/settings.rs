@@ -3,6 +3,59 @@ use std::path::{Path, PathBuf};
 
 use crate::photo_shader::FilterMode;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridViewOptions {
+    pub show_info: bool,
+    pub show_filename: bool,
+    pub show_rating: bool,
+    pub show_flag: bool,
+    pub show_dimensions: bool,
+    pub show_camera: bool,
+    pub show_date: bool,
+}
+
+impl Default for GridViewOptions {
+    fn default() -> Self {
+        Self {
+            show_info: false,
+            show_filename: true,
+            show_rating: true,
+            show_flag: true,
+            show_dimensions: false,
+            show_camera: false,
+            show_date: false,
+        }
+    }
+}
+
+impl GridViewOptions {
+    pub fn any_field_enabled(self) -> bool {
+        self.show_filename
+            || self.show_flag
+            || self.show_rating
+            || self.show_dimensions
+            || self.show_camera
+            || self.show_date
+    }
+
+    pub fn show_primary_row(self) -> bool {
+        self.show_info && (self.show_filename || self.show_flag || self.show_rating)
+    }
+
+    pub fn show_secondary_row(self) -> bool {
+        self.show_info && (self.show_dimensions || self.show_camera || self.show_date)
+    }
+
+    pub fn footer_height(self) -> f32 {
+        match (self.show_primary_row(), self.show_secondary_row()) {
+            (true, true) => 40.0,
+            (true, false) => 24.0,
+            (false, true) => 22.0,
+            (false, false) => 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppSettings {
     pub xmp_sidecars: bool,
@@ -16,6 +69,7 @@ pub struct AppSettings {
     pub default_linear_light: bool,
     pub default_icc: bool,
     pub default_sharpen: f32,
+    pub grid_view: GridViewOptions,
 }
 
 impl Default for AppSettings {
@@ -38,6 +92,7 @@ impl Default for AppSettings {
             default_linear_light: true,
             default_icc: true,
             default_sharpen: 0.12,
+            grid_view: GridViewOptions::default(),
         }
     }
 }
@@ -70,6 +125,17 @@ impl AppSettings {
                 "include_subfolders" => cfg.include_subfolders = val == "1" || val == "true",
                 "default_linear_light" => cfg.default_linear_light = val == "1" || val == "true",
                 "default_icc" => cfg.default_icc = val == "1" || val == "true",
+                "grid_show_info" => cfg.grid_view.show_info = val == "1" || val == "true",
+                "grid_show_filename" => {
+                    cfg.grid_view.show_filename = val == "1" || val == "true"
+                }
+                "grid_show_rating" => cfg.grid_view.show_rating = val == "1" || val == "true",
+                "grid_show_flag" => cfg.grid_view.show_flag = val == "1" || val == "true",
+                "grid_show_dimensions" => {
+                    cfg.grid_view.show_dimensions = val == "1" || val == "true"
+                }
+                "grid_show_camera" => cfg.grid_view.show_camera = val == "1" || val == "true",
+                "grid_show_date" => cfg.grid_view.show_date = val == "1" || val == "true",
                 "default_sharpen" => {
                     if let Ok(v) = val.parse::<f32>() {
                         cfg.default_sharpen = v.clamp(0.0, 1.0);
@@ -151,6 +217,34 @@ impl AppSettings {
         ));
         out.push_str(&format!("default_icc\t{}\n", u8::from(self.default_icc)));
         out.push_str(&format!("default_sharpen\t{:.3}\n", self.default_sharpen));
+        out.push_str(&format!(
+            "grid_show_info\t{}\n",
+            u8::from(self.grid_view.show_info)
+        ));
+        out.push_str(&format!(
+            "grid_show_filename\t{}\n",
+            u8::from(self.grid_view.show_filename)
+        ));
+        out.push_str(&format!(
+            "grid_show_rating\t{}\n",
+            u8::from(self.grid_view.show_rating)
+        ));
+        out.push_str(&format!(
+            "grid_show_flag\t{}\n",
+            u8::from(self.grid_view.show_flag)
+        ));
+        out.push_str(&format!(
+            "grid_show_dimensions\t{}\n",
+            u8::from(self.grid_view.show_dimensions)
+        ));
+        out.push_str(&format!(
+            "grid_show_camera\t{}\n",
+            u8::from(self.grid_view.show_camera)
+        ));
+        out.push_str(&format!(
+            "grid_show_date\t{}\n",
+            u8::from(self.grid_view.show_date)
+        ));
         if let Some(last) = &self.last_folder {
             out.push_str(&format!("last_folder\t{}\n", last.to_string_lossy()));
         }
@@ -419,4 +513,37 @@ fn unescape_mount_path(s: &str) -> String {
         .replace("\\011", "\t")
         .replace("\\012", "\n")
         .replace("\\134", "\\")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GridViewOptions;
+
+    #[test]
+    fn grid_view_options_defaults_and_footer_heights() {
+        let mut opts = GridViewOptions::default();
+        assert!(!opts.show_info);
+        assert!(opts.show_filename);
+        assert!(opts.show_flag);
+        assert!(opts.show_rating);
+        assert!(!opts.show_dimensions);
+        assert!(!opts.show_camera);
+        assert!(!opts.show_date);
+        assert_eq!(opts.footer_height(), 0.0);
+
+        opts.show_info = true;
+        assert_eq!(opts.footer_height(), 24.0);
+
+        opts.show_dimensions = true;
+        assert_eq!(opts.footer_height(), 40.0);
+
+        opts.show_filename = false;
+        opts.show_flag = false;
+        opts.show_rating = false;
+        assert_eq!(opts.footer_height(), 22.0);
+
+        opts.show_dimensions = false;
+        assert!(!opts.any_field_enabled());
+        assert_eq!(opts.footer_height(), 0.0);
+    }
 }
