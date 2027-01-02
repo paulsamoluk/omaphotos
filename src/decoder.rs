@@ -91,6 +91,7 @@ pub struct ExifSummary {
 #[derive(Debug, Clone)]
 pub struct DecodedPhoto {
     pub id: u64,
+    pub path: PathBuf,
     /// Display dimensions (after EXIF orientation)
     pub width: u32,
     pub height: u32,
@@ -255,6 +256,7 @@ pub fn decode_photo(path: &Path, id: u64, apply_icc: bool) -> Result<DecodedPhot
 
     Ok(DecodedPhoto {
         id,
+        path: path.to_path_buf(),
         width,
         height,
         raw_width,
