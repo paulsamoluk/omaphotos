@@ -224,6 +224,7 @@ pub enum Message {
     TrashFinished(Result<TrashSummary, String>),
     ClearActionNotice,
     SetGridThumbSize(f32),
+    GridScrolled(f32),
     ToggleGridViewOptionsBar,
     SetGridShowInfo(bool),
     ToggleGridInfoField(GridInfoField),
@@ -339,6 +340,8 @@ pub struct OmaphotosApp {
     edit_redo: HashMap<PathBuf, Vec<PhotoEdits>>,
     last_edit_op: Option<(PathBuf, &'static str, Instant)>,
     grid_thumb_size: f32,
+    grid_scroll_id: iced::widget::Id,
+    grid_scroll_y: f32,
     show_grid_view_options: bool,
     grid_context_menu: Option<GridContextMenu>,
     last_right_click_pos: Point,
@@ -443,6 +446,8 @@ impl OmaphotosApp {
             edit_redo: HashMap::new(),
             last_edit_op: None,
             grid_thumb_size: 210.0,
+            grid_scroll_id: iced::widget::Id::new("omaphotos_grid_scroll"),
+            grid_scroll_y: 0.0,
             show_grid_view_options: false,
             grid_context_menu: None,
             last_right_click_pos: Point::ORIGIN,
@@ -750,6 +755,7 @@ impl OmaphotosApp {
         self.editing_batch_tags = false;
         self.batch_tag_input.clear();
         self.batch_tag_status = None;
+        self.grid_scroll_y = 0.0;
 
         if self.files.is_empty() {
             self.loading_active = false;
@@ -757,6 +763,7 @@ impl OmaphotosApp {
         }
 
         let mut tasks = Vec::new();
+        tasks.push(self.reset_grid_scroll());
         tasks.push(self.load_current_and_neighbors());
 
         // Stream ALL thumbnails in the folder (no hard cap) with bounded concurrency (6 workers)
@@ -917,15 +924,26 @@ impl OmaphotosApp {
         if let Some(cached) = self.photo_cache.get(&(right_path.clone(), icc)).cloned() {
             self.compare_right_photo = Some(cached);
             Task::none()
-        } else if !self.in_flight_decodes.contains(&(right_path.clone(), icc)) {
-            self.spawn_decode(right_path, icc)
         } else {
-            Task::none()
+            if self
+                .compare_right_photo
+                .as_ref()
+                .is_some_and(|p| p.path != right_path)
+            {
+                self.compare_right_photo = None;
+            }
+            if !self.in_flight_decodes.contains(&(right_path.clone(), icc)) {
+                self.spawn_decode(right_path, icc)
+            } else {
+                Task::none()
+            }
         }
     }
 
     fn load_current_and_neighbors(&mut self) -> Task<Message> {
         let Some(active_path) = self.files.get(self.current_index).cloned() else {
+            self.active_photo = None;
+            self.loading_active = false;
             return Task::none();
         };
 
@@ -937,8 +955,18 @@ impl OmaphotosApp {
             self.loading_active = false;
             self.error_message = None;
         } else {
+            if self
+                .active_photo
+                .as_ref()
+                .is_some_and(|p| p.path != active_path)
+            {
+                self.active_photo = None;
+            }
             self.loading_active = true;
-            tasks.push(self.spawn_decode(active_path, icc));
+            self.error_message = None;
+            if !self.in_flight_decodes.contains(&(active_path.clone(), icc)) {
+                tasks.push(self.spawn_decode(active_path, icc));
+            }
         }
 
         let len = self.files.len();
@@ -1019,7 +1047,54 @@ impl OmaphotosApp {
         }
     }
 
+    fn is_grid_visible(&self) -> bool {
+        !self.fullscreen_mode
+            && !self.show_settings
+            && !self.import.open
+            && !self.export_modal_open
+            && self.view_mode == ViewMode::Grid
+    }
+
+    fn restore_grid_scroll_task(&self) -> Task<Message> {
+        operation::scroll_to(
+            self.grid_scroll_id.clone(),
+            scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(self.grid_scroll_y.max(0.0)),
+            },
+        )
+    }
+
+    fn reset_grid_scroll(&mut self) -> Task<Message> {
+        self.grid_scroll_y = 0.0;
+        operation::scroll_to(
+            self.grid_scroll_id.clone(),
+            scrollable::AbsoluteOffset {
+                x: Some(0.0),
+                y: Some(0.0),
+            },
+        )
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let was_grid_visible = self.is_grid_visible();
+        let was_sidebar = self.app_settings.show_sidebar;
+        let task = self.update_inner(message);
+        let is_grid_visible_now = self.is_grid_visible();
+
+        let grid_remounted = (!was_grid_visible && is_grid_visible_now)
+            || (was_grid_visible
+                && is_grid_visible_now
+                && was_sidebar != self.app_settings.show_sidebar);
+
+        if grid_remounted && self.grid_scroll_y > 0.0 {
+            Task::batch([task, self.restore_grid_scroll_task()])
+        } else {
+            task
+        }
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::OpenFolderDialog => {
                 return Task::perform(
@@ -1778,6 +1853,12 @@ impl OmaphotosApp {
             }
             Message::ToggleIcc(v) => {
                 self.settings.apply_icc = v;
+                if self.view_mode == ViewMode::Compare {
+                    return Task::batch([
+                        self.load_current_and_neighbors(),
+                        self.load_compare_right(),
+                    ]);
+                }
                 return self.load_current_and_neighbors();
             }
             Message::ToggleCompare => {
@@ -2023,9 +2104,11 @@ impl OmaphotosApp {
             }
             Message::SetGridFilter(f) => {
                 self.grid_filter = f;
+                return self.reset_grid_scroll();
             }
             Message::SetGridSort(s) => {
                 self.grid_sort = s;
+                return self.reset_grid_scroll();
             }
             Message::OpenLibraryScope(scope) => {
                 self.grid_context_menu = None;
@@ -2039,9 +2122,11 @@ impl OmaphotosApp {
             }
             Message::SetCameraFilter(cam) => {
                 self.camera_filter = cam;
+                return self.reset_grid_scroll();
             }
             Message::SetTagFilter(tag) => {
                 self.tag_filter = tag;
+                return self.reset_grid_scroll();
             }
             Message::StartSearch => {
                 self.editing_search = true;
@@ -2053,6 +2138,7 @@ impl OmaphotosApp {
             }
             Message::SearchQueryChanged(q) => {
                 self.search_query = q;
+                return self.reset_grid_scroll();
             }
             Message::ResetGridFilters => {
                 self.grid_filter = GridFilter::All;
@@ -2060,6 +2146,7 @@ impl OmaphotosApp {
                 self.tag_filter = None;
                 self.search_query.clear();
                 self.editing_search = false;
+                return self.reset_grid_scroll();
             }
             Message::ExportPicksDialog => {
                 return self.update(Message::OpenExportModal(true));
@@ -2407,6 +2494,11 @@ impl OmaphotosApp {
             }
             Message::SetGridThumbSize(size) => {
                 self.grid_thumb_size = size.clamp(110.0, 360.0);
+            }
+            Message::GridScrolled(y) => {
+                if y.is_finite() {
+                    self.grid_scroll_y = y.max(0.0);
+                }
             }
             Message::ToggleGridViewOptionsBar => {
                 self.show_grid_view_options = !self.show_grid_view_options;
@@ -2869,6 +2961,10 @@ impl OmaphotosApp {
                 && self.view_mode == ViewMode::Grid
         });
 
+        let mut layers = stack![root_container]
+            .width(Length::Fill)
+            .height(Length::Fill);
+
         if let Some(menu) = show_ctx_menu {
             let backdrop = mouse_area(
                 container(text(""))
@@ -2883,13 +2979,10 @@ impl OmaphotosApp {
             let menu_layer =
                 responsive(move |viewport| self.view_grid_context_menu(menu, viewport));
 
-            stack![root_container, backdrop, menu_layer]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        } else {
-            root_container.into()
+            layers = layers.push(backdrop).push(menu_layer);
         }
+
+        layers.into()
     }
 
     fn view_sidebar(&self) -> Element<'_, Message> {
@@ -5164,12 +5257,10 @@ impl OmaphotosApp {
             Message::GridBackgroundRightClicked,
         );
 
-        let mut grid_col = column![filter_bar]
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let mut header_bars = column![filter_bar].width(Length::Fill);
 
         if self.show_grid_view_options {
-            grid_col = grid_col.push(self.view_grid_options_bar());
+            header_bars = header_bars.push(self.view_grid_options_bar());
         }
 
         if self.confirm_trash_rejects {
@@ -5202,7 +5293,7 @@ impl OmaphotosApp {
                 },
                 ..Default::default()
             });
-            grid_col = grid_col.push(confirm_bar);
+            header_bars = header_bars.push(confirm_bar);
         }
 
         if let Some(notice) = &self.action_notice {
@@ -5228,14 +5319,17 @@ impl OmaphotosApp {
                 },
                 ..Default::default()
             });
-            grid_col = grid_col.push(notice_bar);
+            header_bars = header_bars.push(notice_bar);
         }
 
         if !self.grid_selected.is_empty() {
-            grid_col = grid_col.push(self.view_grid_batch_bar());
+            header_bars = header_bars.push(self.view_grid_batch_bar());
         }
 
-        grid_col.push(grid_area).into()
+        column![header_bars, grid_area]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     fn view_grid_context_menu(
@@ -5970,6 +6064,8 @@ impl OmaphotosApp {
         }
 
         scrollable(rows_col)
+            .id(self.grid_scroll_id.clone())
+            .on_scroll(|vp| Message::GridScrolled(vp.absolute_offset().y))
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
