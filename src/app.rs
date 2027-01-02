@@ -39,7 +39,7 @@ use crate::settings::{
     AppSettings, DriveEntry, default_pictures_dir, list_external_drives, list_subfolders,
     settings_path,
 };
-use crate::theme::AppPalette;
+use crate::theme::{AppPalette, system_fonts};
 use crate::xmp;
 
 static NEXT_PHOTO_ID: AtomicU64 = AtomicU64::new(1);
@@ -3570,7 +3570,7 @@ impl OmaphotosApp {
                 let version_pill = container(
                     text(version_str.clone())
                         .size(12)
-                        .font(iced::Font::MONOSPACE)
+                        .font(system_fonts().mono)
                         .color(accent),
                 )
                 .padding(Padding::from([3, 9]))
@@ -3611,6 +3611,7 @@ impl OmaphotosApp {
                 });
 
                 let platform = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
+                let fonts = system_fonts();
 
                 column![
                     hero_card,
@@ -3621,6 +3622,10 @@ impl OmaphotosApp {
                     self.diag_row("GPU Adapter", &self.gpu_info),
                     self.diag_row("Platform", &platform),
                     self.diag_row("Color Pipeline", "zune-jpeg SIMD + qcms ICC + Linear-Light"),
+                    self.diag_row(
+                        "Fonts",
+                        &format!("{} / {}", fonts.ui_name, fonts.mono_name),
+                    ),
                     self.divider(),
                     text("PROJECT").size(11).color(p.text_muted),
                     self.diag_row("Repository", "github.com/paulsamoluk/omaphotos"),
@@ -3681,7 +3686,7 @@ impl OmaphotosApp {
                         space::horizontal(),
                         text(val_str)
                             .size(11)
-                            .font(iced::Font::MONOSPACE)
+                            .font(system_fonts().mono)
                             .color(p.text_primary),
                     ]
                     .align_y(Alignment::Center),
@@ -4547,7 +4552,7 @@ impl OmaphotosApp {
             let counter_pill = container(
                 text(counter)
                     .size(11)
-                    .font(iced::Font::MONOSPACE)
+                    .font(system_fonts().mono)
                     .color(p.text_secondary),
             )
             .padding(Padding::from([3, 9]))
@@ -5281,7 +5286,7 @@ impl OmaphotosApp {
                 r = r.push(
                     text(sc)
                         .size(10)
-                        .font(iced::Font::MONOSPACE)
+                        .font(system_fonts().mono)
                         .color(text_muted)
                         .wrapping(text::Wrapping::None),
                 );
@@ -5312,7 +5317,7 @@ impl OmaphotosApp {
                     r = r.push(
                         text(sc)
                             .size(10)
-                            .font(iced::Font::MONOSPACE)
+                            .font(system_fonts().mono)
                             .color(text_muted)
                             .wrapping(text::Wrapping::None),
                     );
@@ -6305,7 +6310,7 @@ impl OmaphotosApp {
                 text("Exit Fullscreen").size(12).color(text_primary),
                 text("Esc")
                     .size(11)
-                    .font(iced::Font::MONOSPACE)
+                    .font(system_fonts().mono)
                     .color(text_muted),
             ]
             .spacing(8)
@@ -6393,7 +6398,7 @@ impl OmaphotosApp {
         let zoom_btn = button(
             text(zoom_label)
                 .size(11)
-                .font(iced::Font::MONOSPACE)
+                .font(system_fonts().mono)
                 .color(text_secondary),
         )
         .padding(Padding::from([2, 7]))
@@ -6420,7 +6425,7 @@ impl OmaphotosApp {
             nav_btn("‹", Message::PrevPhoto),
             text(format!("{} / {}", self.current_index + 1, self.files.len()))
                 .size(11)
-                .font(iced::Font::MONOSPACE)
+                .font(system_fonts().mono)
                 .color(text_secondary),
             text(display_name).size(12).color(text_primary),
         ]
@@ -6702,7 +6707,7 @@ impl OmaphotosApp {
                 header_row = header_row.push(
                     text(specs.join(" · "))
                         .size(11)
-                        .font(iced::Font::MONOSPACE)
+                        .font(system_fonts().mono)
                         .color(p.text_secondary),
                 );
             }
@@ -7457,7 +7462,7 @@ impl OmaphotosApp {
             space::horizontal(),
             text(count.to_string())
                 .size(11)
-                .font(iced::Font::MONOSPACE)
+                .font(system_fonts().mono)
                 .color(muted),
         ]
         .spacing(8)
@@ -7729,7 +7734,7 @@ impl OmaphotosApp {
             let raw_badge = container(
                 text(format!("+{}", raw_ext))
                     .size(10)
-                    .font(iced::Font::MONOSPACE)
+                    .font(system_fonts().mono)
                     .color(accent),
             )
             .padding(Padding::from([1, 5]))
@@ -7761,7 +7766,7 @@ impl OmaphotosApp {
                 column![
                     text(value.to_string())
                         .size(12)
-                        .font(iced::Font::MONOSPACE)
+                        .font(system_fonts().mono)
                         .color(p.text_primary),
                     text(caption.to_string()).size(9).color(p.text_muted),
                 ]
